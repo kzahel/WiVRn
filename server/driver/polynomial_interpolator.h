@@ -77,7 +77,11 @@ private:
 						closest = &i;
 				}
 				if (closest and closest->y->dot(*stored.y) < 0)
+				{
 					*stored.y *= -1;
+					if (stored.dy)
+						*stored.dy *= -1;
+				}
 			}
 		}
 	}

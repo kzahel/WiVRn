@@ -199,7 +199,8 @@ void pose_list::add_sample(XrTime production_timestamp, XrTime timestamp, const 
 			        pose.angular_velocity.y,
 			        pose.angular_velocity.z};
 
-			orientation.dy.emplace(0.5f * (angular_velocity * q).coeffs());
+			const auto dq = angular_velocity * q;
+			orientation.dy.emplace(0.5f * Eigen::Vector4f(dq.w(), dq.x(), dq.y(), dq.z()));
 		}
 	}
 

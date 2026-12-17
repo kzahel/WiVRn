@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+add_executable(test_pose_list
+    test_pose_list.cpp
+    ../server/driver/pose_list.cpp
+    ../server/driver/clock_offset.cpp
+)
+target_include_directories(test_pose_list PRIVATE ../server)
+target_link_libraries(test_pose_list PRIVATE
+    aux_math aux_os aux_util xrt-external-openxr xrt-interfaces
+    Eigen3::Eigen wivrn-common wivrn-external
+)
+add_test(NAME test_pose_list COMMAND test_pose_list)
