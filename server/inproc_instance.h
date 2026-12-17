@@ -31,6 +31,8 @@
 // - xrGetSystem -> is_system_available: waits up to WIVRN_CONNECT_TIMEOUT_S
 //   seconds (unset or negative: forever; 0: do not wait) for the handshake,
 //   then reports XR_ERROR_FORM_FACTOR_UNAVAILABLE if no headset is connected.
+//   A fatal listener error is terminal: waiters wake up and every later
+//   xrGetSystem reports XR_ERROR_FORM_FACTOR_UNAVAILABLE immediately.
 // - create_system: builds the WiVRn session (compositor, Vulkan Video
 //   encoders, devices) on the accepted connection.
 //

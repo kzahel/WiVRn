@@ -47,6 +47,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 
 // Shared with the server sources; the executables define it in their main.
@@ -138,8 +139,10 @@ class instance;
 std::atomic<instance *> live_instance{nullptr};
 
 // comp_multi's system compositor is destroyed by st_oxr before the system
-// devices (our wivrn_session). Stop the session threads first so they never
-// touch a freed system compositor.
+// devices (our wivrn_session). Stop the session first, while all of its state
+// is alive: cancel its sockets, join the network and worker threads, stop
+// frame production and drain the encoder and sender threads, so none of them
+// touches a freed system compositor or session member.
 std::atomic<wivrn_session *> hooked_session{nullptr};
 void (*original_syscomp_destroy)(xrt_system_compositor *) = nullptr;
 
@@ -162,7 +165,8 @@ class instance : public xrt_instance
 
 	std::mutex mutex;
 	std::condition_variable cv;
-	bool headset_ready = false; // ::connection holds a completed handshake
+	bool headset_ready = false;   // ::connection holds a completed handshake
+	bool listener_failed = false; // terminal: no headset can connect anymore
 	std::jthread accept_thread;
 
 	xrt_result_t is_system_available(bool * out_available);
@@ -175,6 +179,7 @@ class instance : public xrt_instance
 	void drain_control(std::stop_token stop);
 	void accept_headset(std::stop_token stop);
 	void start_accepting();
+	void fail_listener(const char * reason);
 
 public:
 	using base_t = xrt_instance;
@@ -284,7 +289,24 @@ void instance::drain_control(std::stop_token stop)
 
 void instance::start_accepting()
 {
+	{
+		std::lock_guard lock(mutex);
+		if (listener_failed)
+			return;
+	}
 	accept_thread = std::jthread([this](std::stop_token stop) { accept_headset(stop); });
+}
+
+// Publishes the terminal listener state and wakes xrGetSystem waiters, which
+// would otherwise sleep until WIVRN_CONNECT_TIMEOUT_S (or forever).
+void instance::fail_listener(const char * reason)
+{
+	U_LOG_E("WiVRn headset listener on TCP port %d failed (%s): no headset can connect to this instance", port, reason);
+	{
+		std::lock_guard lock(mutex);
+		listener_failed = true;
+	}
+	cv.notify_all();
 }
 
 // Accepts the first headset and completes the WiVRn handshake. Later
@@ -301,7 +323,17 @@ void instance::accept_headset(std::stop_token stop)
 	{
 		if (wivrn_poll(&fd, 1, 100) < 0)
 		{
-			U_LOG_E("Headset listener poll failed");
+#ifdef _WIN32
+			const int error = WSAGetLastError();
+#else
+			const int error = errno;
+#endif
+			fail_listener(std::system_category().message(error).c_str());
+			return;
+		}
+		if (fd.revents & (POLLERR | POLLHUP | POLLNVAL))
+		{
+			fail_listener("socket error");
 			return;
 		}
 		if (not(fd.revents & POLLIN))
@@ -344,7 +376,7 @@ xrt_result_t instance::is_system_available(bool * out_available)
 		timeout_s = std::strtol(value, nullptr, 10);
 
 	std::unique_lock lock(mutex);
-	if (not headset_ready and timeout_s != 0)
+	if (not headset_ready and not listener_failed and timeout_s != 0)
 	{
 		if (timeout_s < 0)
 			U_LOG_W("Waiting for a WiVRn headset on TCP port %d (WIVRN_CONNECT_TIMEOUT_S=-1)", port);
@@ -353,7 +385,7 @@ xrt_result_t instance::is_system_available(bool * out_available)
 		if (enc_state == wivrn_connection::encryption_state::pairing)
 			U_LOG_W("WiVRn headset pairing PIN: %s", pin.c_str());
 
-		auto ready = [this] { return headset_ready; };
+		auto ready = [this] { return headset_ready or listener_failed; };
 		if (timeout_s < 0)
 			cv.wait(lock, ready);
 		else
@@ -361,7 +393,9 @@ xrt_result_t instance::is_system_available(bool * out_available)
 	}
 
 	*out_available = headset_ready;
-	if (not headset_ready)
+	if (not headset_ready and listener_failed)
+		U_LOG_E("WiVRn headset listener failed, xrGetSystem will report XR_ERROR_FORM_FACTOR_UNAVAILABLE");
+	else if (not headset_ready)
 		U_LOG_W("No WiVRn headset connected yet, xrGetSystem will report XR_ERROR_FORM_FACTOR_UNAVAILABLE");
 	return XRT_SUCCESS;
 }
