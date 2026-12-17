@@ -21,7 +21,30 @@
 #include "wivrn_packets.h"
 
 #include <cstdint>
+#if defined(__linux__)
 #include <linux/input-event-codes.h>
+#else
+// Linux evdev codes (stable kernel ABI) used as the gamepad mapping keys;
+// only uinput consumes them, but the mapping table is shared.
+#define BTN_SOUTH 0x130
+#define BTN_EAST 0x131
+#define BTN_NORTH 0x133
+#define BTN_WEST 0x134
+#define BTN_X BTN_NORTH
+#define BTN_Y BTN_WEST
+#define BTN_TL 0x136
+#define BTN_TR 0x137
+#define BTN_SELECT 0x13a
+#define BTN_START 0x13b
+#define BTN_THUMBL 0x13d
+#define BTN_THUMBR 0x13e
+#define ABS_X 0x00
+#define ABS_Y 0x01
+#define ABS_Z 0x02
+#define ABS_RX 0x03
+#define ABS_RY 0x04
+#define ABS_RZ 0x05
+#endif
 
 namespace wivrn
 {

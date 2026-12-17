@@ -33,6 +33,7 @@
 #include "xrt/xrt_results.h"
 
 #include <unordered_map>
+#include <utility>
 
 static_assert(std::to_underlying(XR_BODY_JOINT_COUNT_FB) == std::to_underlying(XRT_BODY_JOINT_COUNT_FB));
 static_assert(std::to_underlying(XR_FULL_BODY_JOINT_COUNT_META) == std::to_underlying(XRT_FULL_BODY_JOINT_COUNT_META));
@@ -84,7 +85,7 @@ static inline bool is_joint_set_active(wivrn::from_headset::body_type body_type,
 			return set.body_joint_set_bd.is_active;
 		default:
 			assert(false);
-			__builtin_unreachable();
+			std::unreachable();
 	}
 }
 
@@ -131,7 +132,7 @@ xrt_body_joint_set body_joints_list::interpolate(const xrt_body_joint_set & a, c
 			break;
 		default:
 			assert(false);
-			__builtin_unreachable();
+			std::unreachable();
 	}
 	return result;
 }
@@ -163,7 +164,7 @@ xrt_body_joint_set body_joints_list::extrapolate(const xrt_body_joint_set & a, c
 			break;
 		default:
 			assert(false);
-			__builtin_unreachable();
+			std::unreachable();
 	}
 	return result;
 }
@@ -330,7 +331,7 @@ wivrn_body_tracker::wivrn_body_tracker(xrt_device * hmd, wivrn::wivrn_session & 
 			break;
 		default:
 			assert(false);
-			__builtin_unreachable();
+			std::unreachable();
 	}
 
 	inputs = inputs_array.data();
