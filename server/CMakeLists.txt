@@ -94,6 +94,11 @@ set(XRT_IPC_MSG_SOCK_FILENAME     "wivrn/comp_ipc" CACHE STRING "Service socket 
 set(XRT_IPC_SERVICE_PID_FILENAME  "wivrn.pid"      CACHE STRING "Service pidfile filename")
 set(XRT_OXR_RUNTIME_SUFFIX        "wivrn"          CACHE STRING "OpenXR client library suffix")
 
+if (WIVRN_BUILD_SERVER_INPROC)
+	# The OpenXR runtime gets xrt_instance_create from WiVRn instead of Monado's prober
+	set(XRT_OPENXR_INPROC_INSTANCE_LIBRARIES wivrn-runtime-inproc)
+endif()
+
 FetchContent_MakeAvailable(monado)
 
 if (WIVRN_BUILD_SERVER_HOST_CORE)
@@ -128,13 +133,18 @@ if (WIVRN_BUILD_SERVER_HOST_CORE)
 		list(APPEND server_targets wivrn-server-headless)
 		add_executable(wivrn-server-headless headless_main.cpp)
 	endif()
+	if (WIVRN_BUILD_SERVER_INPROC)
+		# Linked into the OpenXR runtime library, see XRT_OPENXR_INPROC_INSTANCE_LIBRARIES
+		list(APPEND server_targets wivrn-runtime-inproc)
+		add_library(wivrn-runtime-inproc STATIC inproc_instance.cpp)
+		target_compile_definitions(wivrn-runtime-inproc PRIVATE WIVRN_SERVER_INPROC)
+		target_link_libraries(wivrn-runtime-inproc PRIVATE st_oxr comp_client)
+	endif()
 
 	foreach(server_target IN LISTS server_targets)
 		target_sources(${server_target} PRIVATE
 				accept_connection.cpp
 				hostname.cpp
-				ipc_server_cb.cpp
-				target_instance_wivrn.cpp
 				wivrn_ipc.cpp
 
 				audio/audio_setup.cpp
@@ -185,6 +195,10 @@ if (WIVRN_BUILD_SERVER_HOST_CORE)
 		target_include_directories(${server_target} PRIVATE .)
 
 		target_link_libraries(${server_target} PRIVATE xrt-external-renderdoc)
+		if (NOT server_target STREQUAL "wivrn-runtime-inproc")
+			target_sources(${server_target} PRIVATE ipc_server_cb.cpp target_instance_wivrn.cpp)
+			target_link_libraries(${server_target} PRIVATE ipc_server)
+		endif()
 		if (server_target STREQUAL "wivrn-server")
 			target_link_libraries(${server_target} PRIVATE CLI11::CLI11)
 		endif()
@@ -325,7 +339,6 @@ if (WIVRN_BUILD_SERVER_HOST_CORE)
 				base
 				comp_multi
 				comp_util
-				ipc_server
 				target_helpers
 				xrt-external-openxr
 				xrt-interfaces
@@ -344,7 +357,9 @@ if (WIVRN_BUILD_SERVER_HOST_CORE)
 
 		target_compile_definitions(${server_target} PRIVATE JSON_DIAGNOSTICS=1)
 
-		install(TARGETS ${server_target})
+		if (NOT server_target STREQUAL "wivrn-runtime-inproc")
+			install(TARGETS ${server_target})
+		endif()
 	endforeach()
 
 	if (WIVRN_BUILD_SERVER_SHELL)

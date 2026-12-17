@@ -29,7 +29,12 @@
 #include "configuration.h"
 #include "driver/app_pacer.h"
 #include "driver/xrt_cast.h"
+#ifdef WIVRN_SERVER_INPROC
+#include "inproc_instance.h"
+#include "multi/comp_multi_private.h"
+#else
 #include "server/ipc_server.h"
+#endif
 #include "utils/load_icon.h"
 #include "utils/method.h"
 #include "utils/scoped_lock.h"
@@ -75,6 +80,31 @@
 
 namespace wivrn
 {
+
+#ifdef WIVRN_SERVER_INPROC
+namespace
+{
+// In-process runtime: the OpenXR application is the only client and there is
+// no ipc_server. Its native compositors are tracked by comp_multi; holding
+// list_and_timing_lock keeps them alive (they unregister under that lock).
+template <typename F>
+void for_each_inproc_client(xrt_system_compositor * xsysc, F && f)
+{
+	if (not xsysc)
+		return;
+	auto * msc = multi_system_compositor(xsysc);
+	scoped_lock lock(msc->list_and_timing_lock);
+	for (auto * mc: msc->clients)
+	{
+		if (mc)
+			f(*mc);
+	}
+}
+
+// All in-process clients share one id: there is only one application.
+constexpr uint32_t inproc_client_id = 0;
+} // namespace
+#endif
 
 bool is_forced_extension(const char * ext_name)
 {
@@ -408,12 +438,16 @@ void wivrn_session::request_stop()
 
 	net_thread.request_stop();
 	worker_thread.request_stop();
+#ifndef WIVRN_SERVER_INPROC
 	ipc_server_stop(mnd_ipc_server);
+#endif
 }
 
 void wivrn_session::pause_session()
 {
+#ifndef WIVRN_SERVER_INPROC
 	assert(mnd_ipc_server);
+#endif
 
 	// notify clients about session pause
 
@@ -437,7 +471,9 @@ void wivrn_session::pause_session()
 
 void wivrn_session::resume_session()
 {
+#ifndef WIVRN_SERVER_INPROC
 	assert(mnd_ipc_server);
+#endif
 
 	// reset session components and send descriptor packets to headset
 
@@ -962,6 +998,20 @@ void wivrn_session::operator()(const from_headset::start_app & request)
 
 void wivrn_session::operator()(const from_headset::get_running_applications &)
 {
+#ifdef WIVRN_SERVER_INPROC
+	to_headset::running_applications msg{};
+	bool any = false;
+	for_each_inproc_client(system_compositor, [&](struct multi_compositor &) { any = true; });
+	if (any)
+		msg.applications.push_back(
+		        {
+		                .name = inproc::application_name(),
+		                .id = inproc_client_id,
+		                .overlay = false,
+		                .active = true,
+		        });
+	connection->send_control(std::move(msg));
+#else
 	assert(mnd_ipc_server);
 	scoped_lock lock(mnd_ipc_server->global_state.lock);
 	to_headset::running_applications msg{};
@@ -983,13 +1033,17 @@ void wivrn_session::operator()(const from_headset::get_running_applications &)
 		        });
 	}
 	connection->send_control(std::move(msg));
+#endif
 }
 
 void wivrn_session::operator()(const from_headset::set_active_application & req)
 {
+#ifndef WIVRN_SERVER_INPROC
+	// In-process there is a single, always active application.
 	assert(mnd_ipc_server);
 	ipc_server_set_active_client(mnd_ipc_server, req.id);
 	ipc_server_update_state(mnd_ipc_server);
+#endif
 	// Send a refreshed application list
 	(*this)(from_headset::get_running_applications{});
 }
@@ -1176,6 +1230,9 @@ void wivrn_session::set_foveated_size(uint32_t width, uint32_t height)
 
 void wivrn_session::quit_if_no_client()
 {
+#ifndef WIVRN_SERVER_INPROC
+	// In-process, the application owns the runtime's lifetime: never
+	// self-terminate, keep waiting for the headset to come back.
 	uint32_t count;
 	{
 		scoped_lock lock(xrt_system.sessions.mutex);
@@ -1186,6 +1243,7 @@ void wivrn_session::quit_if_no_client()
 		U_LOG_I("No OpenXR client connected, exiting");
 		request_stop();
 	}
+#endif
 }
 
 static bool is_audio_changed(const from_headset::headset_info_packet & prev_info, const from_headset::headset_info_packet & info)
@@ -1273,7 +1331,9 @@ std::pair<bool, std::optional<std::string>> wivrn_session::validate_headset_info
 
 void wivrn_session::reconnect(std::stop_token stop)
 {
+#ifndef WIVRN_SERVER_INPROC
 	assert(mnd_ipc_server);
+#endif
 	U_LOG_I("Waiting for new connection");
 
 	while (not stop.stop_requested())
@@ -1342,6 +1402,26 @@ void wivrn_session::reconnect(std::stop_token stop)
 
 void wivrn_session::stop_application(std::optional<uint32_t> id, int64_t timeout_ns)
 {
+#ifdef WIVRN_SERVER_INPROC
+	if (id.has_value() and *id != inproc_client_id)
+		return;
+	bool requested = false;
+	{
+		scoped_lock lock(xrt_system.sessions.mutex);
+		for (uint32_t i = 0; i < xrt_system.sessions.count; ++i)
+		{
+			auto * xs = xrt_system.sessions.pairs[i].xs;
+			if (not xs)
+				continue;
+			U_LOG_I("Request exit for application %s", inproc::application_name().c_str());
+			if (auto xret = xrt_session_request_exit(xs); xret != XRT_SUCCESS)
+				U_LOG_W("Failed to request exit for application: %s", u_str_xrt_result(xret));
+			requested = true;
+		}
+	}
+	if (requested)
+		session_loss.lock()->emplace(inproc_client_id, os_monotonic_get_ns() + timeout_ns);
+#else
 	assert(mnd_ipc_server);
 	scoped_lock lock(mnd_ipc_server->global_state.lock);
 	for (auto & t: mnd_ipc_server->threads)
@@ -1369,10 +1449,22 @@ void wivrn_session::stop_application(std::optional<uint32_t> id, int64_t timeout
 			session_loss.lock()->emplace(client_id, when);
 		}
 	}
+#endif
 }
 
 void wivrn_session::update_client_states(bool visible, bool focused)
 {
+#ifdef WIVRN_SERVER_INPROC
+	if (session_loss.lock()->contains(inproc_client_id))
+		return;
+	U_LOG_D("Setting session state for in-process app: visible=%s focused=%s",
+	        visible ? "true" : "false",
+	        focused ? "true" : "false");
+	const auto now = os_monotonic_get_ns();
+	for_each_inproc_client(system_compositor, [&](struct multi_compositor & mc) {
+		xrt_syscomp_set_state(system_compositor, &mc.base.base, visible, focused, now);
+	});
+#else
 	assert(mnd_ipc_server);
 	scoped_lock lock(mnd_ipc_server->global_state.lock);
 	auto locked = session_loss.lock();
@@ -1390,10 +1482,30 @@ void wivrn_session::update_client_states(bool visible, bool focused)
 		        current ? "true" : "false");
 		xrt_syscomp_set_state(system_compositor, t.ics.xc, visible and current, focused and current, os_monotonic_get_ns());
 	}
+#endif
 }
 
 void wivrn_session::poll_session_loss()
 {
+#ifdef WIVRN_SERVER_INPROC
+	bool lost = false;
+	{
+		auto locked = session_loss.lock();
+		auto it = locked->find(inproc_client_id);
+		if (it != locked->end() and it->second <= os_monotonic_get_ns())
+		{
+			locked->erase(it);
+			lost = true;
+		}
+	}
+	if (lost)
+	{
+		U_LOG_I("Terminating %s", inproc::application_name().c_str());
+		for_each_inproc_client(system_compositor, [&](struct multi_compositor & mc) {
+			xrt_syscomp_notify_lost(system_compositor, &mc.base.base);
+		});
+	}
+#else
 	assert(mnd_ipc_server);
 	scoped_lock lock(mnd_ipc_server->global_state.lock);
 	auto locked = session_loss.lock();
@@ -1414,6 +1526,7 @@ void wivrn_session::poll_session_loss()
 		}
 		it = locked->erase(it);
 	}
+#endif
 }
 
 xrt_result_t wivrn_session::get_roles(xrt_system_roles * out_roles)
@@ -1453,6 +1566,10 @@ xrt_result_t wivrn_session::feature_dec(xrt_device_feature_type type)
 
 void wivrn_session::destroy()
 {
+	// Join the network and worker threads before the devices they use are
+	// destroyed. Already done by the IPC server on shutdown; required for the
+	// in-process runtime, where st_oxr destroys the system devices directly.
+	stop();
 	delete this;
 }
 } // namespace wivrn

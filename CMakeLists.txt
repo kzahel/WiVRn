@@ -52,7 +52,7 @@ endif()
 
 option(WIVRN_BUILD_CLIENT "Build WiVRn client" OFF)
 option(WIVRN_BUILD_SERVER "Build WiVRn server" ON)
-if(APPLE OR WIN32)
+if((APPLE OR WIN32) AND NOT (DEFINED XRT_FEATURE_SERVICE AND NOT XRT_FEATURE_SERVICE))
     set(WIVRN_DEFAULT_HEADLESS ${WIVRN_BUILD_SERVER})
 endif()
 option(WIVRN_BUILD_SERVER_HEADLESS "Build the minimal headless WiVRn server" ${WIVRN_DEFAULT_HEADLESS})
@@ -61,15 +61,27 @@ if(NOT WIVRN_BUILD_SERVER OR NOT WIVRN_LINUX_HOST)
     set(WIVRN_BUILD_SERVER_SHELL OFF)
 endif()
 
+option(WIVRN_BUILD_SERVER_LIBRARY "Build OpenXR library for WiVRn server" ${WIVRN_BUILD_SERVER})
+
+# With XRT_FEATURE_SERVICE=OFF there is no Monado IPC service: the whole WiVRn
+# server (session, compositor, encoders, headset connection) is linked into the
+# OpenXR runtime library and runs inside the application process.
+set(WIVRN_BUILD_SERVER_INPROC OFF)
+if(WIVRN_BUILD_SERVER AND WIVRN_BUILD_SERVER_LIBRARY AND DEFINED XRT_FEATURE_SERVICE AND NOT XRT_FEATURE_SERVICE)
+    set(WIVRN_BUILD_SERVER_INPROC ON)
+    if(WIVRN_BUILD_SERVER_SHELL OR WIVRN_BUILD_SERVER_HEADLESS)
+        message(FATAL_ERROR "XRT_FEATURE_SERVICE=OFF (in-process runtime) is incompatible with WIVRN_BUILD_SERVER_SHELL / WIVRN_BUILD_SERVER_HEADLESS")
+    endif()
+endif()
+
 set(WIVRN_BUILD_SERVER_HOST_CORE OFF)
-if(WIVRN_BUILD_SERVER_SHELL OR WIVRN_BUILD_SERVER_HEADLESS)
+if(WIVRN_BUILD_SERVER_SHELL OR WIVRN_BUILD_SERVER_HEADLESS OR WIVRN_BUILD_SERVER_INPROC)
     set(WIVRN_BUILD_SERVER_HOST_CORE ON)
 endif()
 set(WIVRN_USE_DBUS_CONTROL ${WIVRN_BUILD_SERVER_SHELL})
 option(WIVRN_USE_UINPUT "Enable Linux uinput-based HID forwarding" ${WIVRN_LINUX_HOST})
 option(WIVRN_USE_APPLICATIONS "Enable desktop application listing and icons" ${WIVRN_LINUX_HOST})
 
-option(WIVRN_BUILD_SERVER_LIBRARY "Build OpenXR library for WiVRn server" ${WIVRN_BUILD_SERVER})
 option(WIVRN_BUILD_DASHBOARD "Build WiVRn dashboard" OFF)
 option(WIVRN_BUILD_WIVRNCTL "Build wivrnctl" ${WIVRN_LINUX_HOST})
 option(WIVRN_BUILD_DISSECTOR "Build Wireshark dissector" OFF)
@@ -402,7 +414,7 @@ endif()
 
 add_subdirectory(tools)
 
-foreach(TARGET_NAME wivrn wivrn-server wivrn-server-headless wivrn-dashboard wivrn-common wivrn-dissector wivrnctl)
+foreach(TARGET_NAME wivrn wivrn-server wivrn-server-headless wivrn-runtime-inproc wivrn-dashboard wivrn-common wivrn-dissector wivrnctl)
     if(TARGET ${TARGET_NAME})
         if(MSVC)
             target_compile_options(${TARGET_NAME} PRIVATE /W4 /fp:fast /Zc:preprocessor /Zc:__cplusplus /utf-8 /bigobj)
