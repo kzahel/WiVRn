@@ -32,6 +32,7 @@
 #if defined(_WIN32)
 #include <cstdlib>
 #include <mstcpip.h>
+#include <mswsock.h>
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
@@ -144,42 +145,54 @@ enable_dual_stack_socket(native_socket_t fd)
 		throw_last_socket_error();
 }
 
+// Emulates MSG_DONTWAIT for a single receiving thread without toggling FIONBIO.
+// Switching the whole socket to non-blocking mode would also affect concurrent
+// senders on other threads (video over UDP, control over TCP), which could then
+// fail with WSAEWOULDBLOCK mid-packet and tear the session down. A zero-timeout
+// readiness check is race-free as long as only one thread receives on the
+// socket, which holds for every WiVRn socket.
 class nonblocking_socket_guard
 {
 public:
-	nonblocking_socket_guard(native_socket_t fd, int flags) :
-	        fd(fd),
-	        active((flags & MSG_DONTWAIT) != 0)
+	nonblocking_socket_guard(native_socket_t fd, int flags)
 	{
-		if (!active)
+		if ((flags & MSG_DONTWAIT) == 0)
 			return;
 
-		u_long enabled = 1;
-		if (ioctlsocket(fd, FIONBIO, &enabled) == SOCKET_ERROR)
-		{
-			active = false;
+		WSAPOLLFD pfd{
+		        .fd = fd,
+		        .events = POLLRDNORM,
+		        .revents = 0,
+		};
+		const int ready = WSAPoll(&pfd, 1, 0);
+		if (ready == SOCKET_ERROR)
 			throw_last_socket_error();
-		}
+		// POLLHUP / POLLERR also make recv return immediately (0 or an error).
+		would_block = ready == 0;
 	}
 
-	~nonblocking_socket_guard()
+	// True when the receive must report EWOULDBLOCK instead of blocking. Sets
+	// both WSAGetLastError() and errno so either error path sees it.
+	bool should_return_would_block() const
 	{
-		if (!active)
-			return;
-
-		u_long disabled = 0;
-		ioctlsocket(fd, FIONBIO, &disabled);
+		if (would_block)
+		{
+			WSASetLastError(WSAEWOULDBLOCK);
+			set_errno_from_wsa(WSAEWOULDBLOCK);
+		}
+		return would_block;
 	}
 
 private:
-	native_socket_t fd;
-	bool active;
+	bool would_block = false;
 };
 
 int
 recvmsg(native_socket_t fd, msghdr * msg, int flags)
 {
 	nonblocking_socket_guard guard(fd, flags);
+	if (guard.should_return_would_block())
+		return -1;
 
 	std::vector<WSABUF> buffers(msg->msg_iovlen);
 	for (size_t i = 0; i < msg->msg_iovlen; ++i)
@@ -289,13 +302,16 @@ writev(native_socket_t fd, const iovec * iov, int iovcnt)
 	return sendmsg(fd, &header, 0);
 }
 
-size_t
-peek_next_datagram_size(native_socket_t fd)
+// Without this, an ICMP "port unreachable" (for example after the headset
+// closes its UDP socket) makes the next recv on the socket fail with
+// WSAECONNRESET, which would tear down the stream socket.
+void
+disable_udp_connreset(native_socket_t fd)
 {
-	u_long bytes_available = 0;
-	if (ioctlsocket(fd, FIONREAD, &bytes_available) == SOCKET_ERROR)
+	BOOL report = FALSE;
+	DWORD bytes_returned = 0;
+	if (WSAIoctl(fd, SIO_UDP_CONNRESET, &report, sizeof(report), nullptr, 0, &bytes_returned, nullptr, nullptr) == SOCKET_ERROR)
 		throw_last_socket_error();
-	return static_cast<size_t>(bytes_available);
 }
 
 #endif
@@ -407,6 +423,7 @@ wivrn::UDP::UDP()
 		throw_last_socket_error();
 #if defined(_WIN32)
 	enable_dual_stack_socket(fd);
+	disable_udp_connreset(fd);
 #endif
 	set_close_on_exec(fd);
 }
@@ -561,11 +578,20 @@ wivrn::TCPListener::TCPListener(int port)
 	enable_dual_stack_socket(fd);
 #endif
 
+#if defined(_WIN32)
+	// On Windows SO_REUSEADDR lets another process silently bind the same port
+	// and steal headset connections; ask for exclusive use instead (TIME_WAIT
+	// does not prevent re-listening on Windows).
+	int exclusive = 1;
+	if (set_socket_option(fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, exclusive) < 0)
+#else
 	int reuse_addr = 1;
 	if (set_socket_option(fd, SOL_SOCKET, SO_REUSEADDR, reuse_addr) < 0)
+#endif
 	{
+		const int error = last_socket_error();
 		close_socket(fd);
-		throw_last_socket_error();
+		throw std::system_error(error, std::system_category());
 	}
 
 	sockaddr_in6 addr{};
@@ -575,15 +601,17 @@ wivrn::TCPListener::TCPListener(int port)
 
 	if (bind(fd, (sockaddr *)&addr, sizeof(addr)) < 0)
 	{
+		const int error = last_socket_error();
 		close_socket(fd);
-		throw_last_socket_error();
+		throw std::system_error(error, std::system_category(), "bind TCP port " + std::to_string(port));
 	}
 
 	int backlog = 1;
 	if (listen(fd, backlog) < 0)
 	{
+		const int error = last_socket_error();
 		close_socket(fd);
-		throw_last_socket_error();
+		throw std::system_error(error, std::system_category(), "listen on TCP port " + std::to_string(port));
 	}
 }
 
@@ -592,10 +620,11 @@ std::pair<wivrn::deserialization_packet, sockaddr_in6> wivrn::UDP::receive_from_
 	sockaddr_in6 addr;
 	socklen_t addrlen = sizeof(addr);
 
-#if defined(_WIN32)
-	size_t size = peek_next_datagram_size(fd);
-#elif defined(__APPLE__)
-	// Darwin does not return the full datagram length for MSG_TRUNC with a zero-sized buffer.
+#if defined(_WIN32) || defined(__APPLE__)
+	// Windows FIONREAD reports every queued byte rather than the next datagram
+	// size (and 0 for an empty datagram), and Darwin does not return the full
+	// datagram length for MSG_TRUNC with a zero-sized buffer: use a buffer that
+	// fits any UDP payload instead.
 	constexpr size_t size = 65536;
 #else
 	ssize_t size = recvfrom(fd, nullptr, 0, MSG_PEEK | MSG_TRUNC, (sockaddr *)&addr, &addrlen);
@@ -835,16 +864,28 @@ wivrn::deserialization_packet wivrn::TCP::receive_raw()
 	if (capacity_left > 0)
 	{
 		auto * write_ptr = data.data() + data.size();
-		ssize_t received_size = recv(fd, reinterpret_cast<char *>(write_ptr), static_cast<int>(capacity_left),
 #if defined(_WIN32)
-		                             0
+		ssize_t received_size;
+		{
+			nonblocking_socket_guard guard(fd, MSG_DONTWAIT);
+			if (guard.should_return_would_block())
+				return {};
+			received_size = recv(fd, reinterpret_cast<char *>(write_ptr), static_cast<int>(capacity_left), 0);
+			if (received_size < 0)
+			{
+				// Capture the error before any other socket call can overwrite it.
+				const int error = WSAGetLastError();
+				if (error == WSAEWOULDBLOCK)
+					return {};
+				throw std::system_error(error, std::system_category());
+			}
+		}
 #else
-		                             MSG_DONTWAIT
-#endif
-		);
+		ssize_t received_size = recv(fd, reinterpret_cast<char *>(write_ptr), static_cast<int>(capacity_left), MSG_DONTWAIT);
 
 		if (received_size < 0)
 			throw_last_socket_error();
+#endif
 
 		if (received_size == 0)
 			throw socket_shutdown{};
@@ -1072,6 +1113,8 @@ std::pair<wivrn::UDP, wivrn::UDP> wivrn::make_local_datagram_pair()
 
 	UDP first(first_fd);
 	UDP second(second_fd);
+	disable_udp_connreset(first.get_fd());
+	disable_udp_connreset(second.get_fd());
 
 	sockaddr_in first_addr{};
 	first_addr.sin_family = AF_INET;

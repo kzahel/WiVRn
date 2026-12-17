@@ -190,7 +190,7 @@ std::array<wivrn::compositor::image, 2> make_images(wivrn::vk_bundle & vk, std::
 		        VmaAllocationCreateInfo{.usage = VMA_MEMORY_USAGE_AUTO},
 		        std::format("compositor YCbCr image {}", i),
 		};
-		vk::Image vk_image{image};
+		vk::Image vk_image = image;
 		return wivrn::compositor::image{
 		        .image{std::move(image)},
 		        .view_y{
@@ -744,9 +744,23 @@ compositor::compositor(wivrn_session & session) :
         squasher(vk, render_extent(session.get_info())),
         foveation(vk, images[0].image.info().extent, settings[0].encoder_name == encoder_videotoolbox)
 {
-	comp_base * c_base = this;
+	struct comp_base * c_base = this;
 	// Ensure we can safely cast pointers
 	assert(intptr_t(&base) == intptr_t(this));
+#ifdef _WIN32
+	// Monado's Windows sync paths (vkImportSemaphoreWin32HandleKHR for
+	// layer_commit_with_semaphore, vkImportFenceWin32HandleKHR for
+	// layer_commit) select handle types from vk_bundle::external, which
+	// vk_init_from_given fills from physical-device capabilities only. The
+	// FD extension flags are meaningless here.
+	const bool external_fence_fd = false;
+	const bool external_semaphore_fd = false;
+	const bool external_fence_win32 = vk.has_device_ext(VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME);
+	const bool external_semaphore_win32 = vk.has_device_ext(VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME);
+#else
+	const bool external_fence_fd = vk.has_device_ext(VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME);
+	const bool external_semaphore_fd = vk.has_device_ext(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME);
+#endif
 	auto res = vk_init_from_given(
 	        &c_base->vk,
 	        (PFN_vkGetInstanceProcAddr)vk.instance.getProcAddr("vkGetInstanceProcAddr"),
@@ -755,8 +769,8 @@ compositor::compositor(wivrn_session & session) :
 	        *vk.device,
 	        vk.queue.family_index,
 	        0,
-	        vk.has_device_ext(VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME),
-	        vk.has_device_ext(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME),
+	        external_fence_fd,
+	        external_semaphore_fd,
 	        std::get<vk::PhysicalDeviceVulkan12Features>(vk.feat).timelineSemaphore,
 	        true, // in Vulkan 1.2
 #ifdef __APPLE__
@@ -765,6 +779,27 @@ compositor::compositor(wivrn_session & session) :
 	        vk.has_instance_ext(VK_EXT_DEBUG_UTILS_EXTENSION_NAME),
 	        log_level);
 	vk::detail::resultCheck(vk::Result(res), "vk_init_from_given");
+
+#ifdef _WIN32
+	// Physical-device support is not enough: the Win32 import/export entry
+	// points are only valid when the device extension was enabled. Never
+	// advertise a handle type whose functions were not loaded.
+	if (not external_semaphore_win32 or not c_base->vk.vkImportSemaphoreWin32HandleKHR or not c_base->vk.vkGetSemaphoreWin32HandleKHR)
+	{
+		c_base->vk.external.binary_semaphore_win32_handle = false;
+		c_base->vk.external.binary_semaphore_d3d12_fence = false;
+		c_base->vk.external.timeline_semaphore_win32_handle = false;
+		c_base->vk.external.timeline_semaphore_d3d12_fence = false;
+	}
+	if (not external_fence_win32 or not c_base->vk.vkImportFenceWin32HandleKHR or not c_base->vk.vkGetFenceWin32HandleKHR)
+		c_base->vk.external.fence_win32_handle = false;
+	U_LOG_IFL_I(log_level,
+	            "Win32 sync: fence=%d binary_semaphore=%d timeline_semaphore=%d (timeline feature %d)",
+	            c_base->vk.external.fence_win32_handle,
+	            c_base->vk.external.binary_semaphore_win32_handle,
+	            c_base->vk.external.timeline_semaphore_win32_handle,
+	            c_base->vk.features.timeline_semaphore);
+#endif
 
 	c_base->vk.version = vk_bundle::api_version;
 	// vk_init_from_given can't enable calibrated timestamps; do it here.
@@ -824,7 +859,7 @@ compositor::~compositor()
 	for (unsigned i = 0; i < encoder_thread_count(); ++i)
 		encoder_threads[i].join();
 	vk.device.waitIdle();
-	comp_base * c_base = this;
+	struct comp_base * c_base = this;
 	comp_swapchain_shared_garbage_collect(&cscs);
 	comp_swapchain_shared_destroy(&cscs, &c_base->vk);
 	comp_base_fini(this);

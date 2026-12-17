@@ -227,11 +227,13 @@ public:
 		socklen_t addrlen = sizeof(addr);
 
 		native_socket_t fd2 = ::accept(fd, (sockaddr *)&addr, &addrlen);
-#if !defined(_WIN32)
-		fcntl(fd, F_SETFD, FD_CLOEXEC);
-#endif
 		if (fd2 == invalid_socket_handle)
+#if defined(_WIN32)
+			throw std::system_error{WSAGetLastError(), std::system_category()};
+#else
 			throw std::system_error{errno, std::generic_category()};
+		fcntl(fd2, F_SETFD, FD_CLOEXEC);
+#endif
 
 		return {T{fd2}, addr};
 	}

@@ -248,7 +248,11 @@ wivrn::vk_bundle::vk_bundle() :
 		        VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
 		        VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
 #ifdef _WIN32
+		        // Monado's compositor needs all three to share swapchain
+		        // images and sync objects with the application's device
 		        VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+		        VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME,
+		        VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
 #elif defined(__APPLE__)
 		        VK_EXT_METAL_OBJECTS_EXTENSION_NAME,
 #else
@@ -258,10 +262,6 @@ wivrn::vk_bundle::vk_bundle() :
 		// Optional extensions
 		std::set<const char *, strless> opt_device_extensions = {
 		        // For Monado
-#ifdef _WIN32
-		        VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME,
-		        VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
-#endif
 #ifdef __APPLE__
 		        "VK_KHR_portability_subset",
 #endif
