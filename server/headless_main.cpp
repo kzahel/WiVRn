@@ -12,7 +12,9 @@
 #include "driver/wivrn_connection.h"
 #include "ipc_server_cb.h"
 #include "utils/overloaded.h"
+#include "util/u_file.h"
 #include "util/u_trace_marker.h"
+#include "xrt/xrt_config_build.h"
 #include "version.h"
 #include "wivrn_ipc.h"
 #include "wivrn_packets.h"
@@ -22,6 +24,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -208,6 +211,34 @@ configure_server_environment()
 	set_environment_variable("INTEL_DEBUG", "noccs", false);
 }
 
+#if !defined(_WIN32)
+// Monado binds its IPC socket at <runtime dir>/XRT_IPC_MSG_SOCK_FILENAME but
+// only creates the runtime dir itself (and only for some fallbacks), never the
+// "wivrn/" subdirectory. Resolve the path the same way Monado does and create
+// the parent so a fresh XDG_RUNTIME_DIR does not fail with ENOENT on bind().
+bool
+ensure_ipc_socket_directory()
+{
+	char sock_file[PATH_MAX];
+	int size = u_file_get_path_in_runtime_dir(XRT_IPC_MSG_SOCK_FILENAME, sock_file, sizeof(sock_file));
+	if (size <= 0 || size >= static_cast<int>(sizeof(sock_file)))
+	{
+		std::cerr << "Could not resolve Monado IPC socket path\n";
+		return false;
+	}
+
+	auto dir = std::filesystem::path(sock_file, sock_file + size).parent_path();
+	std::error_code ec;
+	std::filesystem::create_directories(dir, ec);
+	if (ec)
+	{
+		std::cerr << "Could not create IPC socket directory " << dir << ": " << ec.message() << "\n";
+		return false;
+	}
+	return true;
+}
+#endif
+
 int
 wait_for_initial_connection(std::stop_token stop_token, wivrn::wivrn_connection::encryption_state state, const std::string & pin)
 {
@@ -288,6 +319,11 @@ main(int argc, char * argv[])
 
 	configure_server_environment();
 	set_environment_variable("WIVRN_HEADLESS_ENABLE_AUDIO", enable_audio ? "1" : "0", true);
+
+#if !defined(_WIN32)
+	if (!ensure_ipc_socket_directory())
+		return EXIT_FAILURE;
+#endif
 
 	wivrn::ipc_server_cb server_cb;
 	ipc_server_main_info server_info{
