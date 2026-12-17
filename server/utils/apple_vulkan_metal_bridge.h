@@ -18,6 +18,7 @@ struct vk_bundle;
 class apple_vulkan_metal_bridge
 {
 public:
+	static constexpr auto source_format = vk::Format::eR16G16B16A16Unorm;
 	static bool supported(const vk_bundle & vk);
 
 	apple_vulkan_metal_bridge(vk_bundle & vk, vk::Extent2D extent, std::span<CVPixelBufferRef const> pixel_buffers);

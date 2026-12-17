@@ -41,15 +41,6 @@ vec4 sample_foveated(uint ix, uint iy, uint iz)
 	uint xmin = ubo.x[MAX_DIM * iz + ix];
 	uint xmax = ubo.x[MAX_DIM * iz + ix + 1];
 
-#ifdef WIVRN_LINEAR_RESAMPLE
-	const ivec2 source_size = textureSize(source[iz], 0);
-	uint min_x = min(min(xmin, xmax), uint(source_size.x - 1));
-	uint min_y = min(ymin, uint(source_size.y - 1));
-	xmax = max(max(xmin, xmax), min_x + 1);
-	ymax = max(ymax, min_y + 1);
-	xmin = min_x;
-	ymin = min_y;
-#endif
 	uint xstep = (xmax - xmin + MAX_SAMPLES - 1) / MAX_SAMPLES;
 	uint ystep = (ymax - ymin + MAX_SAMPLES - 1) / MAX_SAMPLES;
 

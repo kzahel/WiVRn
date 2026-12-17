@@ -319,14 +319,6 @@ namespace wivrn
 
 void foveation::compute_params()
 {
-	if (rgba)
-	{
-		// Use an identity defoveation map with the VideoToolbox resample.
-		for (auto & view: params)
-			view = {{uint16_t(foveated_size.width)}, {uint16_t(foveated_size.height)}};
-		return;
-	}
-
 	for (size_t i = 0; i < 2; ++i)
 	{
 		const auto & fov = last.fovs[i];
@@ -384,12 +376,6 @@ void foveation::update_foveation(const from_headset::foveation & packet)
 {
 	std::lock_guard lock(mutex);
 	foveation_angles = packet.angles;
-}
-
-static void fill_linear(std::span<uint32_t> boundaries, bool flip, size_t offset, size_t size, size_t count)
-{
-	for (size_t i = 0; i <= count; ++i)
-		boundaries[i] = offset + (flip ? count - i : i) * size / count;
 }
 
 static void fill_ubo(
@@ -480,10 +466,7 @@ void foveation::update_ubo(
 			extent = src_rect[view].extent.w;
 		}
 		const auto x = std::span(ubo.x + view * RENDER_FOVEATION_BUFFER_DIMENSIONS, RENDER_FOVEATION_BUFFER_DIMENSIONS);
-		if (rgba)
-			fill_linear(x, flip, offset, extent, foveated_size.width);
-		else
-			fill_ubo(x, params[view].x, flip, offset, extent, foveated_size.width);
+		fill_ubo(x, params[view].x, flip, offset, extent, foveated_size.width);
 
 		if (src_rect[view].extent.h < 0)
 		{
@@ -498,10 +481,7 @@ void foveation::update_ubo(
 			extent = src_rect[view].extent.h;
 		}
 		const auto y = std::span(ubo.y + view * RENDER_FOVEATION_BUFFER_DIMENSIONS, RENDER_FOVEATION_BUFFER_DIMENSIONS);
-		if (rgba)
-			fill_linear(y, flip, offset, extent, foveated_size.height);
-		else
-			fill_ubo(y, params[view].y, flip, offset, extent, foveated_size.height);
+		fill_ubo(y, params[view].y, flip, offset, extent, foveated_size.height);
 	}
 	vmaCopyMemoryToAllocation(vk_allocator::instance(), &ubo, gpu_buffer, 0, sizeof(ubo));
 	std::memcpy(gpu_buffer.data<ubo_data>(), &ubo, sizeof(ubo));

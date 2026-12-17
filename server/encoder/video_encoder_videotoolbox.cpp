@@ -5,10 +5,9 @@
 #include "utils/wivrn_vk_bundle.h"
 #include "util/u_logging.h"
 
-#include <Accelerate/Accelerate.h>
+#include <simd/simd.h>
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 
@@ -101,39 +100,6 @@ append_annexb_nal(std::vector<uint8_t> & out, const uint8_t * data, size_t size)
 	out.insert(out.end(), data, data + size);
 }
 
-void
-append_h264_parameter_sets(std::vector<uint8_t> & out, CMFormatDescriptionRef format_description)
-{
-	size_t parameter_set_count = 0;
-	int nal_length = 0;
-	const uint8_t * parameter_set = nullptr;
-	size_t parameter_set_size = 0;
-	OSStatus status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-	        format_description,
-	        0,
-	        &parameter_set,
-	        &parameter_set_size,
-	        &parameter_set_count,
-	        &nal_length);
-	if (status != noErr)
-		throw std::runtime_error("Failed to read H.264 parameter sets: " + osstatus_string(status));
-
-	append_annexb_nal(out, parameter_set, parameter_set_size);
-	for (size_t index = 1; index < parameter_set_count; ++index)
-	{
-		status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-		        format_description,
-		        index,
-		        &parameter_set,
-		        &parameter_set_size,
-		        nullptr,
-		        nullptr);
-		if (status != noErr)
-			throw std::runtime_error("Failed to read H.264 parameter set: " + osstatus_string(status));
-		append_annexb_nal(out, parameter_set, parameter_set_size);
-	}
-}
-
 bool
 is_sync_sample(CMSampleBufferRef sample_buffer)
 {
@@ -147,49 +113,56 @@ is_sync_sample(CMSampleBufferRef sample_buffer)
 }
 
 void
-append_h264_sample(std::vector<uint8_t> & out, CMSampleBufferRef sample_buffer)
+append_annexb_sample(std::vector<uint8_t> & out, CMSampleBufferRef sample_buffer, bool sync)
 {
-	CMFormatDescriptionRef format_description = CMSampleBufferGetFormatDescription(sample_buffer);
-	if (is_sync_sample(sample_buffer))
-		append_h264_parameter_sets(out, format_description);
-
+	const auto desc = CMSampleBufferGetFormatDescription(sample_buffer);
+	const auto get_parameter_set = CMFormatDescriptionGetMediaSubType(desc) == kCMVideoCodecType_HEVC
+	                                     ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+	                                     : CMVideoFormatDescriptionGetH264ParameterSetAtIndex;
+	size_t count = 0;
 	int nal_length = 0;
-	OSStatus status = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
-	        format_description,
-	        0,
-	        nullptr,
-	        nullptr,
-	        nullptr,
-	        &nal_length);
-	if (status != noErr)
-		throw std::runtime_error("Failed to query H.264 NAL length: " + osstatus_string(status));
-	if (nal_length <= 0)
-		throw std::runtime_error("Invalid H.264 NAL length from VideoToolbox");
+	auto status = get_parameter_set(desc, 0, nullptr, nullptr, &count, &nal_length);
+	if (status != noErr || nal_length <= 0 || nal_length > 4)
+		throw std::runtime_error("Invalid VideoToolbox NAL length: " + osstatus_string(status));
+
+	// Prepend all parameter sets (VPS/SPS/PPS for HEVC, SPS/PPS for H.264).
+	if (sync)
+	{
+		for (size_t i = 0; i < count; ++i)
+		{
+			const uint8_t * data = nullptr;
+			size_t size = 0;
+			status = get_parameter_set(desc, i, &data, &size, nullptr, nullptr);
+			if (status != noErr)
+				throw std::runtime_error("Failed to read VideoToolbox parameter set: " + osstatus_string(status));
+			append_annexb_nal(out, data, size);
+		}
+	}
 
 	CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample_buffer);
 	if (block == nullptr)
 		throw std::runtime_error("VideoToolbox sample is missing block buffer");
 
 	const size_t total_size = CMBlockBufferGetDataLength(block);
-	std::vector<uint8_t> avcc(total_size);
-	status = CMBlockBufferCopyDataBytes(block, 0, total_size, avcc.data());
+	std::vector<uint8_t> payload(total_size);
+	status = CMBlockBufferCopyDataBytes(block, 0, total_size, payload.data());
 	if (status != noErr)
-		throw std::runtime_error("Failed to copy H.264 block buffer: " + osstatus_string(status));
+		throw std::runtime_error("Failed to copy VideoToolbox block buffer: " + osstatus_string(status));
 
 	size_t offset = 0;
-	while (offset + nal_length <= avcc.size())
+	while (offset + nal_length <= payload.size())
 	{
 		size_t unit_size = 0;
 		for (size_t i = 0; i < nal_length; ++i)
-			unit_size = (unit_size << 8) | avcc[offset + i];
+			unit_size = (unit_size << 8) | payload[offset + i];
 		offset += nal_length;
-		if (offset + unit_size > avcc.size())
-			throw std::runtime_error("Invalid AVCC NAL length from VideoToolbox");
-		append_annexb_nal(out, avcc.data() + offset, unit_size);
+		if (offset + unit_size > payload.size())
+			throw std::runtime_error("Invalid NAL unit size from VideoToolbox");
+		append_annexb_nal(out, payload.data() + offset, unit_size);
 		offset += unit_size;
 	}
-	if (offset != avcc.size())
-		throw std::runtime_error("Trailing AVCC bytes from VideoToolbox sample");
+	if (offset != payload.size())
+		throw std::runtime_error("Truncated NAL length in VideoToolbox sample");
 }
 
 constexpr uint32_t alpha_bitrate_floor = 5'000'000;
@@ -210,6 +183,41 @@ public:
 		CVPixelBufferUnlockBaseAddress(pixels, 0);
 	}
 };
+
+// Match the Metal kernel, including the high-bit alignment of 10-bit samples.
+template <typename T>
+void convert_pixels(const uint16_t * rgba, CVPixelBufferRef pixels, vk::Extent2D extent, bool alpha)
+{
+	auto pack = [](float value) -> T {
+		value = std::clamp(value, 0.f, 1.f);
+		if constexpr (sizeof(T) == 2)
+			return std::lround(value * 1023) << 6;
+		return std::lround(value * 255);
+	};
+	auto * luma = static_cast<T *>(CVPixelBufferGetBaseAddressOfPlane(pixels, 0));
+	auto * chroma = static_cast<T *>(CVPixelBufferGetBaseAddressOfPlane(pixels, 1));
+	const auto y_stride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 0) / sizeof(T);
+	const auto uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixels, 1) / sizeof(T);
+	for (uint32_t row = 0; row < extent.height; row += 2)
+	{
+		for (uint32_t col = 0; col < extent.width; col += 2)
+		{
+			simd_float3 sum{};
+			for (uint32_t y = row; y < row + 2; ++y)
+				for (uint32_t x = col; x < col + 2; ++x)
+				{
+					const auto * p = rgba + (y * extent.width + x) * 4;
+					const auto rgb = simd_make_float3(p[0], p[1], p[2]) / 65535.f;
+					luma[y * y_stride + x] = pack(alpha ? rgb.x : simd_dot(rgb, simd_float3{0.2126f, 0.7152f, 0.0722f}));
+					sum += rgb;
+				}
+			const auto avg = sum * 0.25f;
+			auto * uv = chroma + row / 2 * uv_stride + col;
+			uv[0] = pack(alpha ? 0.5f : 0.5f + simd_dot(avg, simd_float3{-0.1146f, -0.3854f, 0.5f}));
+			uv[1] = pack(alpha ? 0.5f : 0.5f + simd_dot(avg, simd_float3{0.5f, -0.4542f, -0.0458f}));
+		}
+	}
+}
 } // namespace
 
 video_encoder_videotoolbox::input::~input()
@@ -225,12 +233,16 @@ video_encoder_videotoolbox::video_encoder_videotoolbox(
                                       : std::unique_ptr<idr_handler>(std::make_unique<default_idr_handler>()),
                       true),
         vk(vk),
-        alpha(stream_idx == 2)
+        alpha(stream_idx == 2),
+        ten_bit(settings.bit_depth == 10)
 {
-	if (settings.bit_depth != 8 || settings.codec != h264)
-		throw std::runtime_error("VideoToolbox requires 8-bit H.264");
+	if ((settings.codec != h265 && settings.codec != h264) ||
+	    (settings.bit_depth != 8 && !ten_bit) || (settings.codec == h264 && ten_bit))
+		throw std::runtime_error("VideoToolbox requires 8-bit H.264 or 8/10-bit HEVC");
 
-	const OSType format = alpha ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_32BGRA;
+	const auto codec = settings.codec == h265 ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
+	const OSType format = ten_bit ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+	                              : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
 	const auto attributes = create_source_attributes(extent.width, extent.height, format);
 	const void * keys[] = {
 	        kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
@@ -240,7 +252,7 @@ video_encoder_videotoolbox::video_encoder_videotoolbox(
 	const auto spec = CFDictionaryCreate(kCFAllocatorDefault, keys, values, std::size(keys),
 	                                     &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	const auto status = VTCompressionSessionCreate(kCFAllocatorDefault, extent.width, extent.height,
-	                                               kCMVideoCodecType_H264, spec, attributes, nullptr,
+	                                               codec, spec, attributes, nullptr,
 	                                               output_callback, nullptr, &session);
 	CFRelease(spec);
 	CFRelease(attributes);
@@ -258,9 +270,15 @@ video_encoder_videotoolbox::video_encoder_videotoolbox(
 			CFRelease(attrs);
 			if (status != noErr)
 				throw std::runtime_error("CVPixelBufferCreate: " + osstatus_string(status));
+			CVBufferSetAttachment(input.pixels, kCVImageBufferColorPrimariesKey,
+			                      kCVImageBufferColorPrimaries_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+			CVBufferSetAttachment(input.pixels, kCVImageBufferYCbCrMatrixKey,
+			                      kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
+			CVBufferSetAttachment(input.pixels, kCVImageBufferTransferFunctionKey,
+			                      kCVImageBufferTransferFunction_ITU_R_709_2, kCVAttachmentMode_ShouldPropagate);
 		}
 
-		if (!alpha && apple_vulkan_metal_bridge::supported(vk))
+		if (apple_vulkan_metal_bridge::supported(vk))
 		{
 			try
 			{
@@ -287,7 +305,7 @@ video_encoder_videotoolbox::video_encoder_videotoolbox(
 				input.fence = vk.device.createFence({.flags = vk::FenceCreateFlagBits::eSignaled});
 				input.rgba = buffer_allocation(
 				        vk.device,
-				        {.size = vk::DeviceSize(extent.width) * extent.height * 4, .usage = vk::BufferUsageFlagBits::eTransferDst},
+				        {.size = vk::DeviceSize(extent.width) * extent.height * 4 * sizeof(uint16_t), .usage = vk::BufferUsageFlagBits::eTransferDst},
 				        {.flags = VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT, .usage = VMA_MEMORY_USAGE_AUTO_PREFER_HOST},
 				        "VideoToolbox RGBA staging");
 			}
@@ -304,9 +322,14 @@ void video_encoder_videotoolbox::configure_session(const encoder_settings & sett
 {
 	set_session_property(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
 	set_session_property(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
-	set_session_property(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
-	VTSessionSetProperty(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
-	VTSessionSetProperty(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
+	if (settings.codec == h265)
+		set_session_property(session, kVTCompressionPropertyKey_ProfileLevel,
+		                     ten_bit ? kVTProfileLevel_HEVC_Main10_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel);
+	else if (VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel) != noErr)
+		set_session_property(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_Main_AutoLevel);
+	set_session_property(session, kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunction_ITU_R_709_2);
+	set_session_property(session, kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimaries_ITU_R_709_2);
+	set_session_property(session, kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrix_ITU_R_709_2);
 	auto interval = create_cf_number_s32(alpha ? 1 : std::numeric_limits<int32_t>::max() / 2);
 	VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, interval);
 	CFRelease(interval);
@@ -338,7 +361,8 @@ void video_encoder_videotoolbox::update_bitrate(uint32_t bitrate_bps)
 	if (status != noErr)
 		throw std::runtime_error("VideoToolbox bitrate: " + osstatus_string(status));
 
-	auto bytes = create_cf_number_s64(std::max<uint32_t>(1, bitrate_bps / 8));
+	// Allow a one-second peak of 1.5 times the average for keyframe bursts.
+	auto bytes = create_cf_number_s64(std::max<int64_t>(1, int64_t(bitrate_bps) * 3 / 16));
 	auto seconds = create_cf_number_s64(1);
 	const void * values[] = {bytes, seconds};
 	auto limits = CFArrayCreate(kCFAllocatorDefault, values, 2, &kCFTypeArrayCallBacks);
@@ -353,10 +377,10 @@ void video_encoder_videotoolbox::present_image(vk::Image image, vk::SemaphoreSub
 	auto & input = inputs[slot];
 	input.source = image;
 	input.ready = ready;
-	// Submit Vulkan readback before returning from layer_commit so that each
-	// encoder can convert and compress independently once its fence signals.
 	if (bridge)
 		return;
+
+	// Start the fallback readback before handing the frame to the encoder.
 
 	if (vk.device.waitForFences(*input.fence, true, UINT64_MAX) != vk::Result::eSuccess)
 		throw std::runtime_error("VideoToolbox staging slot wait failed");
@@ -393,31 +417,15 @@ void video_encoder_videotoolbox::copy_pixels(uint8_t slot)
 
 	if (vk.device.waitForFences(*input.fence, true, UINT64_MAX) != vk::Result::eSuccess)
 		throw std::runtime_error("VideoToolbox readback wait failed");
-	auto * rgba = input.rgba.data<uint8_t>();
+	const auto * rgba = input.rgba.data<uint16_t>();
 	vk::detail::resultCheck(vk::Result(vmaInvalidateAllocation(vk_allocator::instance(), input.rgba, 0, VK_WHOLE_SIZE)),
 	                        "VideoToolbox readback invalidate");
 
 	const pixel_buffer_lock lock(input.pixels);
-	if (alpha)
-	{
-		auto * y = static_cast<uint8_t *>(CVPixelBufferGetBaseAddressOfPlane(input.pixels, 0));
-		const auto y_stride = CVPixelBufferGetBytesPerRowOfPlane(input.pixels, 0);
-		for (uint32_t row = 0; row < extent.height; ++row)
-			for (uint32_t x = 0; x < extent.width; ++x)
-				y[row * y_stride + x] = rgba[(row * extent.width + x) * 4];
-
-		std::memset(CVPixelBufferGetBaseAddressOfPlane(input.pixels, 1), 128,
-		            CVPixelBufferGetBytesPerRowOfPlane(input.pixels, 1) * CVPixelBufferGetHeightOfPlane(input.pixels, 1));
-	}
+	if (ten_bit)
+		convert_pixels<uint16_t>(rgba, input.pixels, extent, alpha);
 	else
-	{
-		const vImage_Buffer src{rgba, extent.height, extent.width, size_t(extent.width) * 4};
-		const vImage_Buffer dst{CVPixelBufferGetBaseAddress(input.pixels), extent.height, extent.width,
-		                        CVPixelBufferGetBytesPerRow(input.pixels)};
-		const uint8_t order[4] = {2, 1, 0, 3};
-		if (vImagePermuteChannels_ARGB8888(&src, &dst, order, kvImageNoFlags) != kvImageNoError)
-			throw std::runtime_error("VideoToolbox BGRA conversion failed");
-	}
+		convert_pixels<uint8_t>(rgba, input.pixels, extent, alpha);
 }
 
 void video_encoder_videotoolbox::output_callback(void *, void * frame, OSStatus status, VTEncodeInfoFlags flags, CMSampleBufferRef sample)
@@ -433,7 +441,7 @@ void video_encoder_videotoolbox::output_callback(void *, void * frame, OSStatus 
 			if (!sample || !CMSampleBufferDataIsReady(sample))
 				throw std::runtime_error("VideoToolbox returned an empty sample");
 			request.sync = is_sync_sample(sample);
-			append_h264_sample(request.bitstream, sample);
+			append_annexb_sample(request.bitstream, sample, request.sync);
 		}
 	}
 	catch (const std::exception & e)
@@ -461,11 +469,12 @@ std::optional<video_encoder::data> video_encoder_videotoolbox::encode(uint8_t sl
 	const auto rate = pending_framerate.exchange(0);
 	const auto bitrate = pending_bitrate.exchange(0);
 	if (rate)
+	{
 		update_frame_rate(rate);
+		idr->reset();
+	}
 	if (bitrate)
 		update_bitrate(bitrate);
-	if (rate || bitrate)
-		idr->reset();
 
 	copy_pixels(slot);
 	const bool keyframe = alpha || static_cast<default_idr_handler &>(*idr).get_type(frame_index, stream_idx) == default_idr_handler::frame_type::i;
@@ -518,7 +527,7 @@ std::optional<video_encoder::data> video_encoder_videotoolbox::encode(uint8_t sl
 	        .encoder = this,
 	        .span = request->bitstream,
 	        .mem = request,
-	        .prefer_control = request->sync,
+	        .prefer_control = !alpha && request->sync,
 	};
 }
 

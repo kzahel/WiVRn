@@ -131,7 +131,9 @@ struct apple_vulkan_metal_bridge::impl
 {
 	struct slot_texture
 	{
-		cv_metal_texture_handle cv_texture;
+		cv_metal_texture_handle luma;
+		cv_metal_texture_handle chroma;
+		bool ten_bit;
 	};
 
 	struct source_texture
@@ -175,14 +177,49 @@ struct apple_vulkan_metal_bridge::impl
 			if (queue == nil)
 				throw std::runtime_error("Failed to create Metal command queue for Apple VT GPU bridge");
 
-			NSString * source = @"#include <metal_stdlib>\n"
-			                     "using namespace metal;\n"
-			                     "kernel void rgba_to_bgra(texture2d<half, access::read> src [[texture(0)]],\n"
-			                     "                         texture2d<half, access::write> dst [[texture(1)]],\n"
-			                     "                         uint2 gid [[thread_position_in_grid]]) {\n"
-			                     "  if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;\n"
-			                     "  dst.write(src.read(gid), gid);\n"
-			                     "}\n";
+			NSString * source = [NSString stringWithUTF8String:R"(
+#include <metal_stdlib>
+using namespace metal;
+
+// Full-range 10-bit samples occupy the high bits of each 16-bit word.
+float4 pack_sample(float4 value, bool ten_bit)
+{
+	value = saturate(value);
+	return ten_bit ? round(value * 1023.0f) * (64.0f / 65535.0f) : value;
+}
+
+kernel void rgba_to_ycbcr(texture2d<float, access::read> src [[texture(0)]],
+                          texture2d<float, access::write> luma [[texture(1)]],
+                          texture2d<float, access::write> chroma [[texture(2)]],
+                          constant uint2 & flags [[buffer(0)]],
+                          uint2 gid [[thread_position_in_grid]])
+{
+	if (gid.x >= chroma.get_width() || gid.y >= chroma.get_height())
+		return;
+
+	bool alpha = flags.x;
+	bool ten_bit = flags.y;
+	float3 sum = 0;
+	for (uint y = 0; y < 2; ++y)
+		for (uint x = 0; x < 2; ++x)
+		{
+			uint2 pos = gid * 2 + uint2(x, y);
+			float3 rgb = src.read(pos).rgb;
+			float Y = alpha ? rgb.r : dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+			luma.write(pack_sample(float4(Y), ten_bit), pos);
+			sum += rgb;
+		}
+
+	float2 uv = 0.5f;
+	if (!alpha)
+	{
+		float3 avg = sum * 0.25f;
+		uv.x += dot(avg, float3(-0.1146f, -0.3854f, 0.5f));
+		uv.y += dot(avg, float3(0.5f, -0.4542f, -0.0458f));
+	}
+	chroma.write(pack_sample(float4(uv, 0, 0), ten_bit), gid);
+}
+)"];
 
 			NSError * error = nil;
 			library = [device newLibraryWithSource:source options:nil error:&error];
@@ -190,9 +227,9 @@ struct apple_vulkan_metal_bridge::impl
 				throw std::runtime_error("Failed to compile Metal shader library for Apple VT GPU bridge: " +
 				                         ns_error_string(error, "unknown"));
 
-			id<MTLFunction> function = [library newFunctionWithName:@"rgba_to_bgra"];
+			id<MTLFunction> function = [library newFunctionWithName:@"rgba_to_ycbcr"];
 			if (function == nil)
-				throw std::runtime_error("Failed to create Metal function rgba_to_bgra for Apple VT GPU bridge");
+				throw std::runtime_error("Failed to create Metal function rgba_to_ycbcr for Apple VT GPU bridge");
 
 			pipeline = [device newComputePipelineStateWithFunction:function error:&error];
 			[function release];
@@ -210,21 +247,25 @@ struct apple_vulkan_metal_bridge::impl
 			};
 			for (size_t slot = 0; slot < slot_textures.size(); ++slot)
 			{
-				CVMetalTextureRef cv_texture = nullptr;
-				const CVReturn status = CVMetalTextureCacheCreateTextureFromImage(
-				        kCFAllocatorDefault,
-				        texture_cache,
-				        pixel_buffers[slot],
-				        (__bridge CFDictionaryRef)texture_attributes,
-				        MTLPixelFormatBGRA8Unorm,
-				        extent.width,
-				        extent.height,
-				        0,
-				        &cv_texture);
-				if (status != kCVReturnSuccess || cv_texture == nullptr || CVMetalTextureGetTexture(cv_texture) == nil)
-					throw std::runtime_error("Failed to create destination Metal texture for Apple VT GPU bridge slot " +
-					                         std::to_string(slot) + ": " + std::to_string(int(status)));
-				slot_textures[slot].cv_texture = cv_metal_texture_handle(cv_texture);
+				auto pixels = pixel_buffers[slot];
+				auto make_plane = [&](size_t plane, MTLPixelFormat format) {
+					CVMetalTextureRef texture = nullptr;
+					const auto status = CVMetalTextureCacheCreateTextureFromImage(
+					        kCFAllocatorDefault, texture_cache, pixels, (__bridge CFDictionaryRef)texture_attributes,
+					        format, CVPixelBufferGetWidthOfPlane(pixels, plane), CVPixelBufferGetHeightOfPlane(pixels, plane),
+					        plane, &texture);
+					cv_metal_texture_handle handle(texture);
+					if (status != kCVReturnSuccess || handle.get() == nil)
+						throw std::runtime_error("Failed to create VideoToolbox Metal plane " +
+						                         std::to_string(plane) + ": " + std::to_string(int(status)));
+					return handle;
+				};
+				const bool ten_bit = CVPixelBufferGetPixelFormatType(pixels) == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
+				slot_textures[slot] = {
+				        .luma = make_plane(0, ten_bit ? MTLPixelFormatR16Unorm : MTLPixelFormatR8Unorm),
+				        .chroma = make_plane(1, ten_bit ? MTLPixelFormatRG16Unorm : MTLPixelFormatRG8Unorm),
+				        .ten_bit = ten_bit,
+				};
 			}
 		}
 	}
@@ -277,7 +318,7 @@ struct apple_vulkan_metal_bridge::impl
 		                .pNext = &export_texture,
 		                .image = image,
 		                .viewType = vk::ImageViewType::e2D,
-		                .format = vk::Format::eR8G8B8A8Unorm,
+		                .format = source_format,
 		                .subresourceRange = {
 		                        .aspectMask = vk::ImageAspectFlagBits::eColor,
 		                        .baseMipLevel = 0,
@@ -313,8 +354,8 @@ struct apple_vulkan_metal_bridge::impl
 
 		source_texture & source = get_source_texture(image, source_layer);
 		id<MTLTexture> src = source.texture.get();
-		id<MTLTexture> dst = slot_textures[slot].cv_texture.get();
-		if (src == nil || dst == nil)
+		const auto & dst = slot_textures[slot];
+		if (src == nil)
 			throw std::runtime_error("Apple VT GPU bridge is missing a Metal texture");
 
 		@autoreleasepool
@@ -329,12 +370,15 @@ struct apple_vulkan_metal_bridge::impl
 
 			[encoder setComputePipelineState:pipeline];
 			[encoder setTexture:src atIndex:0];
-			[encoder setTexture:dst atIndex:1];
+			[encoder setTexture:dst.luma.get() atIndex:1];
+			[encoder setTexture:dst.chroma.get() atIndex:2];
+			const uint32_t flags[] = {source_layer == 2, dst.ten_bit};
+			[encoder setBytes:flags length:sizeof(flags) atIndex:0];
 
 			const MTLSize threads = MTLSizeMake(16, 16, 1);
 			const MTLSize groups = MTLSizeMake(
-			        (extent.width + threads.width - 1) / threads.width,
-			        (extent.height + threads.height - 1) / threads.height,
+			        (extent.width / 2 + threads.width - 1) / threads.width,
+			        (extent.height / 2 + threads.height - 1) / threads.height,
 			        1);
 			[encoder dispatchThreadgroups:groups threadsPerThreadgroup:threads];
 			[encoder endEncoding];

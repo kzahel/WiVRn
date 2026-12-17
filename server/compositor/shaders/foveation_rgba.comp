@@ -3,24 +3,25 @@
 #extension GL_GOOGLE_include_directive: require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
-layout(set = 0, binding = 2, rgba8) uniform writeonly restrict image2DArray rgba;
-#define WIVRN_LINEAR_RESAMPLE
+layout(set = 0, binding = 2, rgba16) uniform writeonly restrict image2DArray rgba;
 #include "foveation_sample.inc.glsl"
 layout(constant_id = 0) const int alpha_width = 0;
 
 void main()
 {
 	uvec3 pixel = gl_GlobalInvocationID;
-	if (any(greaterThanEqual(pixel.xy, uvec2(imageSize(rgba).xy))))
+	uvec2 size = uvec2(imageSize(rgba).xy);
+	if (any(greaterThanEqual(pixel.xy, size)))
 		return;
 
 	vec4 colour = sample_foveated(pixel.x, pixel.y, pixel.z);
 	imageStore(rgba, ivec3(pixel), vec4(from_linear_to_srgb(colour.rgb), colour.a));
 
-	if (alpha_width > 0 && (pixel.x % 2u == 0u) && (pixel.y % 2u == 0u))
+	if (alpha_width > 0 && (pixel.x % 2u == 0u) && (pixel.y % 2u == 0u) &&
+	    all(lessThan(pixel.xy + 1u, size)))
 	{
 		// Match the stock decoder's alpha layout: half-resolution eyes side
-		// by side in layer 2. Alpha stays linear through the readback.
+		// by side in layer 2. Alpha stays linear in the red channel.
 		float alpha = (colour.a +
 		               sample_foveated(pixel.x + 1, pixel.y, pixel.z).a +
 		               sample_foveated(pixel.x, pixel.y + 1, pixel.z).a +

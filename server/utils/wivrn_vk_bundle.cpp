@@ -355,6 +355,12 @@ wivrn::vk_bundle::vk_bundle() :
 		// Enable features
 		auto [phys_feat, phys_feat12, phys_feat13] = physical_device.getFeatures2<vk::PhysicalDeviceFeatures2, vk::PhysicalDeviceVulkan12Features, vk::PhysicalDeviceVulkan13Features>();
 
+#if WIVRN_USE_VIDEOTOOLBOX
+		// The foveation shader writes a formatted rgba16 storage image.
+		if (not phys_feat.features.shaderStorageImageExtendedFormats)
+			throw std::runtime_error("GPU does not support extended storage image formats");
+		feat.get().features.shaderStorageImageExtendedFormats = true;
+#endif
 		std::get<vk::PhysicalDeviceVulkan12Features>(feat).descriptorBindingPartiallyBound = phys_feat12.descriptorBindingPartiallyBound;
 		std::get<vk::PhysicalDeviceVulkan12Features>(feat).timelineSemaphore = phys_feat12.timelineSemaphore;
 		std::get<vk::PhysicalDeviceVulkan13Features>(feat).synchronization2 = phys_feat13.synchronization2;

@@ -213,7 +213,6 @@ if (WIVRN_BUILD_SERVER_HOST_CORE)
 				encoder/video_encoder_videotoolbox.cpp
 				utils/apple_vulkan_metal_bridge.mm)
 			target_link_libraries(${server_target} PRIVATE
-				"-framework Accelerate"
 				"-framework Foundation"
 				"-framework Metal"
 				"-framework VideoToolbox"

@@ -37,6 +37,9 @@
 #include "inplace_vector.hpp"
 #include "utils/method.h"
 #include "utils/wivrn_trace.h"
+#if WIVRN_USE_VIDEOTOOLBOX
+#include "utils/apple_vulkan_metal_bridge.h"
+#endif
 
 #include "xrt/xrt_config_build.h" // IWYU pragma: keep
 
@@ -121,7 +124,7 @@ std::array<wivrn::compositor::image, 2> make_images(wivrn::vk_bundle & vk, std::
 			        vk.device,
 			        {
 			                .imageType = vk::ImageType::e2D,
-			                .format = vk::Format::eR8G8B8A8Unorm,
+			                .format = wivrn::apple_vulkan_metal_bridge::source_format,
 			                .extent = {encoders[0].width, encoders[0].height, 1},
 			                .mipLevels = 1,
 			                .arrayLayers = 3, // left, right, packed alpha
@@ -135,7 +138,7 @@ std::array<wivrn::compositor::image, 2> make_images(wivrn::vk_bundle & vk, std::
 			auto view = vk.device.createImageView({
 			        .image = vk::Image(image),
 			        .viewType = vk::ImageViewType::e2DArray,
-			        .format = vk::Format::eR8G8B8A8Unorm,
+			        .format = wivrn::apple_vulkan_metal_bridge::source_format,
 			        .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 3},
 			});
 			return wivrn::compositor::image{

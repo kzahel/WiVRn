@@ -241,9 +241,12 @@ public:
 		}
 
 #if WIVRN_USE_VIDEOTOOLBOX
-		if ((config.name.empty() or config.name == encoder_videotoolbox) and
-		    std::ranges::contains(codecs, video_codec::h264))
-			return {encoder_videotoolbox, video_codec::h264};
+		if (config.name.empty() or config.name == encoder_videotoolbox)
+		{
+			for (auto codec: codecs)
+				if (codec == video_codec::h265 or codec == video_codec::h264)
+					return {encoder_videotoolbox, codec};
+		}
 #endif
 
 #if WIVRN_USE_VULKAN_ENCODE
@@ -332,6 +335,11 @@ std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle & bundle, 
 			dst.height /= 2;
 	}
 
+	auto bit_depth = config.bit_depth ? config.bit_depth : info.bit_depth;
+
+	if (bit_depth and bit_depth != 8 and bit_depth != 10)
+		throw std::runtime_error("invalid bit-depth setting. supported values: 8, 10");
+
 #if WIVRN_USE_VIDEOTOOLBOX
 	const auto vt_streams = std::ranges::count(res, encoder_videotoolbox, &encoder_settings::encoder_name);
 	if (vt_streams != 0)
@@ -339,17 +347,14 @@ std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle & bundle, 
 		if (vt_streams != res.size())
 			throw std::runtime_error("VideoToolbox requires the same RGBA input format for all three streams");
 
+		const auto hevc = std::ranges::find(info.supported_codecs, video_codec::h265, &video_codec_capability::codec);
+		const bool main10 = bit_depth != 8 and hevc != info.supported_codecs.end() and hevc->supports_10bit;
 		for (auto & encoder: res)
-			encoder.bit_depth = 8;
+			encoder.bit_depth = main10 and encoder.codec == video_codec::h265 ? 10 : 8;
 		split_bitrate(res, settings.bitrate_bps);
 		return res;
 	}
 #endif
-
-	auto bit_depth = config.bit_depth ? config.bit_depth : info.bit_depth;
-
-	if (bit_depth and bit_depth != 8 and bit_depth != 10)
-		throw std::runtime_error("invalid bit-depth setting. supported values: 8, 10");
 
 	const bool all_encoders_10bit = std::ranges::all_of(res, [&](const encoder_settings & encoder) {
 		auto it = std::ranges::find(info.supported_codecs, encoder.codec, &video_codec_capability::codec);

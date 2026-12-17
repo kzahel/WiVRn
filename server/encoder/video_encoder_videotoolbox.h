@@ -37,6 +37,7 @@ class video_encoder_videotoolbox : public video_encoder
 
 	wivrn::vk_bundle & vk;
 	const bool alpha;
+	const bool ten_bit;
 	VTCompressionSessionRef session = nullptr;
 	vk::raii::CommandPool cmd_pool = nullptr;
 	std::array<input, num_slots> inputs;
