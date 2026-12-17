@@ -66,7 +66,7 @@ void default_idr_handler::reset()
 	std::unique_lock lock(mutex);
 	U_LOG_D("IDR handler reset");
 	state = need_idr{};
-	non_ref_frames.assign(512, uint64_t(-1));
+	non_ref_frames.fill(uint64_t(-1));
 }
 
 bool default_idr_handler::should_skip(uint64_t frame_id, uint8_t stream_idx)
@@ -125,7 +125,10 @@ default_idr_handler::frame_type default_idr_handler::get_type(uint64_t frame_ind
 		                          return frame_type::p;
 	                          },
 	                          [stream_idx, frame_index](wait_idr_feedback s) {
-		                          if (s.idr_id != frame_index)
+		                          // An older slot may still be queued when should_skip reserves the next IDR.
+		                          if (frame_index < s.idr_id)
+			                          return frame_type::p;
+		                          if (frame_index > s.idr_id)
 			                          U_LOG_W("inconsistent IDR state on stream %d", stream_idx);
 		                          return frame_type::i;
 	                          },

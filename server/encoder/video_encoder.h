@@ -135,6 +135,7 @@ public:
 	                   uint64_t frame_index);
 
 	void on_feedback(const from_headset::feedback &);
+	void mark_dropped(uint64_t frame_index) { idr->set_non_ref(frame_index); }
 	void reset();
 	// Waits until the asynchronous sender has sent every packet this encoder
 	// queued.

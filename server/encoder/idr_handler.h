@@ -20,6 +20,7 @@
 
 #include "wivrn_packets.h"
 
+#include <array>
 #include <cstdint>
 #include <mutex>
 #include <variant>
@@ -33,6 +34,7 @@ public:
 	virtual ~idr_handler();
 	virtual void on_feedback(const from_headset::feedback &) = 0;
 	virtual void reset() = 0;
+	virtual void set_non_ref(uint64_t) {}
 	virtual bool should_skip(uint64_t frame_id, uint8_t stream_idx) = 0;
 };
 
@@ -53,9 +55,11 @@ class default_idr_handler : public idr_handler
 		uint64_t last_ack;
 	};
 	std::variant<need_idr, wait_idr_feedback, running> state;
-	std::vector<uint64_t> non_ref_frames{512, uint64_t(-1)};
+	std::array<uint64_t, 512> non_ref_frames;
 
 public:
+	default_idr_handler() { non_ref_frames.fill(uint64_t(-1)); }
+
 	enum class frame_type
 	{
 		i,
@@ -65,7 +69,7 @@ public:
 	void on_feedback(const from_headset::feedback &) override;
 	void reset() override;
 	bool should_skip(uint64_t frame_id, uint8_t stream_idx) override;
-	void set_non_ref(uint64_t frame_index);
+	void set_non_ref(uint64_t frame_index) override;
 	bool is_non_ref_frame(uint64_t frame_index);
 	frame_type get_type(uint64_t frame_index, uint8_t stream_idx);
 };

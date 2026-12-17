@@ -462,7 +462,10 @@ std::optional<video_encoder::data> video_encoder_videotoolbox::encode(uint8_t sl
 			completed = pending_request->completed;
 		}
 		if (!completed)
+		{
+			idr->reset();
 			return {};
+		}
 		pending_request.reset();
 	}
 

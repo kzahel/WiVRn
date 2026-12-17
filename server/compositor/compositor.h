@@ -54,6 +54,14 @@ public:
 		image_allocation image;
 		vk::raii::ImageView view_y;
 		vk::raii::ImageView view_cbcr;
+		// Both passes update descriptors and mapped buffers for each submission.
+		layer_squasher squasher;
+		wivrn::foveation foveation;
+		vk::raii::CommandPool cmd_pool = nullptr;
+		vk::raii::CommandBuffer cmd = nullptr;
+		vk::raii::QueryPool query_pool = nullptr;
+		uint64_t sem_value = 0;
+		bool has_pending_timestamps = false;
 		to_headset::video_stream_data_shard::view_info_t view_info{};
 		uint64_t frame_index;
 	};
@@ -82,22 +90,17 @@ private:
 	timings foveation_times;
 	wivrn_session & session;
 	vk_bundle vk;
-	vk::raii::CommandPool cmd_pool;
-	vk::raii::QueryPool query_pool;
 
 	std::array<encoder_settings, 3> settings;
 
 	std::array<image, 2> images;
-	vk::raii::CommandBuffer cmd;
 	vk::raii::Semaphore sem;
-	uint64_t sem_value = 0;
+	uint64_t next_signal = 0;
+	size_t next_image = 0;
 
 	std::atomic<float> requested_refresh_rate;
 	std::atomic<float> frame_rate;
 	wivrn::pacer pacer;
-
-	layer_squasher squasher;
-	wivrn::foveation foveation;
 
 	std::array<std::unique_ptr<video_encoder>, 3> encoders;
 
@@ -145,10 +148,7 @@ private:
 	{
 		return XRT_SUCCESS;
 	}
-	xrt_result_t discard_frame(int64_t frame_id)
-	{
-		return XRT_SUCCESS;
-	};
+	xrt_result_t discard_frame(int64_t frame_id);
 
 	xrt_result_t layer_commit(xrt_graphics_sync_handle_t sync_handle);
 
@@ -168,6 +168,7 @@ private:
 	}
 
 	int acquire_image();
+	bool wait_for_image(image &);
 
 	void encoder_work(std::stop_token, unsigned worker);
 

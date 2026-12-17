@@ -114,7 +114,8 @@ std::array<vk::Format, 3> image_formats(int bit_depth)
 	throw std::runtime_error(std::format("Unsupported bit depth {}", bit_depth));
 }
 
-std::array<wivrn::compositor::image, 2> make_images(wivrn::vk_bundle & vk, std::span<wivrn::encoder_settings> encoders)
+std::array<wivrn::compositor::image, 2> make_images(
+        wivrn::vk_bundle & vk, std::span<wivrn::encoder_settings> encoders, vk::Extent3D render_size)
 {
 #if WIVRN_USE_VIDEOTOOLBOX
 	if (encoders[0].encoder_name == wivrn::encoder_videotoolbox)
@@ -145,6 +146,8 @@ std::array<wivrn::compositor::image, 2> make_images(wivrn::vk_bundle & vk, std::
 			        .image{std::move(image)},
 			        .view_y{std::move(view)},
 			        .view_cbcr = nullptr,
+			        .squasher{vk, render_size},
+			        .foveation{vk, {encoders[0].width, encoders[0].height, 1}, true},
 			};
 		};
 		return {make_rgba_image(), make_rgba_image()};
@@ -226,7 +229,10 @@ std::array<wivrn::compositor::image, 2> make_images(wivrn::vk_bundle & vk, std::
 		                                .layerCount = image_info.get().arrayLayers,
 		                        },
 		                },
-		        }};
+		        },
+		        .squasher{vk, render_size},
+		        .foveation{vk, image_info.get().extent, false},
+		};
 	};
 
 	return {make_image(0), make_image(1)};
@@ -315,6 +321,19 @@ xrt_result_t compositor::mark_frame(int64_t frame_id,
 	return XRT_ERROR_VULKAN;
 }
 
+xrt_result_t compositor::discard_frame(int64_t frame_id)
+{
+	// Prediction consumed this ID, but the decoder cannot depend on it.
+	if (session.connected())
+	{
+		for (auto & encoder: encoders)
+			encoder->mark_dropped(frame_id);
+	}
+	if (frame.waited.id == frame_id)
+		comp_frame_clear_locked(&frame.waited);
+	return XRT_SUCCESS;
+}
+
 xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 {
 	u_graphics_sync_unref(&sync_handle);
@@ -327,27 +346,36 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	// Held until the frame is handed to the encoder threads: pause() and
 	// stop() wait for a frame being dispatched, never observe it half-done.
 	std::unique_lock submit_lock(submit_mutex);
-	if (paused or std::ranges::any_of(encode_requests, [](const auto & request) { return request.load() >= 0; })
-	    or not session.connected() or not session.get_offset())
-	{
+	auto drop = [&] {
+		discard_frame(frame.rendering.id);
 		comp_frame_clear_locked(&frame.rendering);
 		return XRT_SUCCESS;
-	}
+	};
+	if (paused or std::ranges::any_of(encode_requests, [](const auto & request) { return request.load() >= 0; })
+	    or not session.connected() or not session.get_offset())
+		return drop();
 
 	int i = acquire_image();
 	if (i < 0)
+		return drop();
+
+	auto & slot = images[i];
+	if (not wait_for_image(slot))
 	{
-		comp_frame_clear_locked(&frame.rendering);
-		return XRT_SUCCESS;
+		slot.busy = false;
+		return drop();
 	}
+	auto & cmd = slot.cmd;
+	auto & query_pool = slot.query_pool;
+	auto & squasher = slot.squasher;
 
 #ifdef XRT_FEATURE_RENDERDOC
 	if (auto r = renderdoc())
 		r->StartFrameCapture(NULL, NULL);
 #endif
 
-	auto & view_info = images[i].view_info;
-	images[i].frame_index = frame.rendering.id;
+	auto & view_info = slot.view_info;
+	slot.frame_index = frame.rendering.id;
 	view_info = {
 	        .display_time = session.get_offset().to_headset(frame.rendering.predicted_display_time_ns),
 	        .alpha = layer_accum.data.env_blend_mode == XRT_BLEND_MODE_ALPHA_BLEND,
@@ -355,7 +383,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 
 	trace::instant_feedback("begin", frame.rendering.id, os_monotonic_get_ns());
 
-	cmd_pool.reset();
+	slot.cmd_pool.reset();
 	cmd.begin({.flags = vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
 
 	cmd.resetQueryPool(*query_pool, 0, 3);
@@ -433,11 +461,11 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	                .dstAccessMask = vk::AccessFlagBits2::eShaderStorageWrite,
 	                .oldLayout = vk::ImageLayout::eUndefined,
 	                .newLayout = vk::ImageLayout::eGeneral,
-	                .image = images[i].image,
+	                .image = slot.image,
 	                .subresourceRange = {
 	                        .aspectMask = vk::ImageAspectFlagBits::eColor,
 	                        .levelCount = 1,
-	                        .layerCount = images[i].image.info().arrayLayers,
+	                        .layerCount = slot.image.info().arrayLayers,
 	                },
 	        });
 
@@ -449,11 +477,11 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 
 	cmd.writeTimestamp(vk::PipelineStageFlagBits::eBottomOfPipe, *query_pool, 1);
 
-	view_info.foveation = foveation.foveate(
+	view_info.foveation = slot.foveation.foveate(
 	        vk.device,
 	        cmd,
-	        images[i].view_y,
-	        images[i].view_cbcr,
+	        slot.view_y,
+	        slot.view_cbcr,
 	        flip_y,
 	        src,
 	        src_rect,
@@ -484,7 +512,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 			                .newLayout = encoder->target_layout,
 			                .srcQueueFamilyIndex = vk.queue.family_index,
 			                .dstQueueFamilyIndex = encoder->target_queue,
-			                .image = images[i].image,
+			                .image = slot.image,
 			                .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor,
 			                                     .baseMipLevel = 0,
 			                                     .levelCount = 1,
@@ -504,10 +532,8 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 
 	const vk::SemaphoreSubmitInfo sem_info{
 	        .semaphore = *sem,
-	        .value = ++sem_value,
-	        .stageMask = settings[0].encoder_name == encoder_videotoolbox
-	                             ? vk::PipelineStageFlagBits2::eAllCommands
-	                             : vk::PipelineStageFlagBits2::eComputeShader,
+	        .value = ++next_signal,
+	        .stageMask = vk::PipelineStageFlagBits2::eAllCommands,
 	};
 
 	{
@@ -523,6 +549,9 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		});
 	}
 
+	slot.sem_value = sem_info.value;
+	slot.has_pending_timestamps = true;
+
 	pacer.mark_timing_point(COMP_TARGET_TIMING_POINT_SUBMIT_END, frame.rendering.id, os_monotonic_get_ns());
 	auto info = pacer.present_to_info(frame.rendering.desired_present_time_ns);
 
@@ -531,14 +560,14 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		if (encoder->stream_idx == 2 and not view_info.alpha)
 			continue;
 		encoder->present_image(
-		        images[i].image,
+		        slot.image,
 		        sem_info,
 		        info.frame_id);
 	}
 
 	const unsigned threads = encoder_thread_count();
 	const unsigned active = threads == 3 && !view_info.alpha ? 2 : threads;
-	images[i].encoders_pending = active;
+	slot.encoders_pending = active;
 	for (unsigned worker = 0; worker < active; ++worker)
 	{
 		[[maybe_unused]] const auto previous = encode_requests[worker].exchange(i);
@@ -554,34 +583,19 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 
 	comp_frame_clear_locked(&frame.rendering);
 
-	if (vk.device.waitSemaphores(vk::SemaphoreWaitInfo{
+	// Wait for the previous submission (never the one just submitted) before
+	// destroying retired client swapchains so no in-flight GPU read can race.
+	const uint64_t previous_sem = sem_info.value - 1;
+	if (previous_sem == 0 or
+	    vk.device.waitSemaphores(vk::SemaphoreWaitInfo{
 	                                     .semaphoreCount = 1,
 	                                     .pSemaphores = &*sem,
-	                                     .pValues = &sem_info.value,
+	                                     .pValues = &previous_sem,
 	                             },
-	                             U_TIME_1S_IN_NS) == vk::Result::eTimeout)
+	                             U_TIME_1S_IN_NS) == vk::Result::eSuccess)
 	{
-		U_LOG_IFL_W(log_level, "compositor timeout");
+		comp_swapchain_shared_garbage_collect(&cscs);
 	}
-	else
-	{
-		auto [res, ts] = query_pool.getResults<uint64_t>(
-		        0,
-		        3,
-		        3 * sizeof(uint64_t),
-		        sizeof(uint64_t),
-		        vk::QueryResultFlagBits::e64 | vk::QueryResultFlagBits::eWait);
-
-		if (res == vk::Result::eSuccess)
-		{
-			static const auto period = vk.physical_device.getProperties().limits.timestampPeriod;
-			squasher_times.add((ts[1] - ts[0]) * period / 1e3);
-			foveation_times.add((ts[2] - ts[1]) * period / 1e3);
-		}
-	}
-
-	// Now is a good point to garbage collect.
-	comp_swapchain_shared_garbage_collect(&cscs);
 
 	return XRT_SUCCESS;
 }
@@ -653,12 +667,44 @@ xrt_result_t compositor::get_view_config(
 	return XRT_ERROR_UNSUPPORTED_VIEW_TYPE;
 }
 
+bool compositor::wait_for_image(image & slot)
+{
+	if (not slot.sem_value)
+		return true;
+
+	const vk::SemaphoreWaitInfo wait{
+	        .semaphoreCount = 1,
+	        .pSemaphores = &*sem,
+	        .pValues = &slot.sem_value,
+	};
+	if (vk.device.waitSemaphores(wait, U_TIME_1S_IN_NS) == vk::Result::eTimeout)
+	{
+		U_LOG_IFL_W(log_level, "compositor timeout");
+		return false;
+	}
+
+	if (slot.has_pending_timestamps)
+	{
+		auto [res, ts] = slot.query_pool.getResults<uint64_t>(
+		        0, 3, 3 * sizeof(uint64_t), sizeof(uint64_t), vk::QueryResultFlagBits::e64);
+		if (res == vk::Result::eSuccess)
+		{
+			static const auto period = vk.physical_device.getProperties().limits.timestampPeriod;
+			squasher_times.add((ts[1] - ts[0]) * period / 1e3);
+			foveation_times.add((ts[2] - ts[1]) * period / 1e3);
+		}
+		slot.has_pending_timestamps = false;
+	}
+	return true;
+}
+
 int compositor::acquire_image()
 {
-	for (size_t i = 0; i < std::size(images); ++i)
+	for (size_t n = 0; n < images.size(); ++n)
 	{
-		auto & image = images[i];
-		if (not image.busy.exchange(true))
+		const auto i = next_image;
+		next_image = (next_image + 1) % images.size();
+		if (not images[i].busy.exchange(true))
 			return i;
 	}
 	return -1;
@@ -738,23 +784,25 @@ compositor::compositor(wivrn_session & session) :
         },
         log_level(debug_get_log_option_log()),
         session(session),
-        cmd_pool(vk.device, vk::CommandPoolCreateInfo{
-                                    .flags = vk::CommandPoolCreateFlagBits::eTransient,
-                                    .queueFamilyIndex = vk.queue.family_index,
-                            }),
-        query_pool(vk.device, vk::QueryPoolCreateInfo{
-                                      .queryType = vk::QueryType::eTimestamp,
-                                      .queryCount = 3,
-                              }),
         settings(get_encoder_settings(vk, session)),
-        images{make_images(vk, settings)},
-        cmd{std::move(vk.device.allocateCommandBuffers({.commandPool = *cmd_pool, .commandBufferCount = 1})[0])},
+        images{make_images(vk, settings, render_extent(session.get_info()))},
         sem{make_semaphore(vk)},
         frame_rate(settings[0].fps),
-        pacer(U_TIME_1S_IN_NS / frame_rate),
-        squasher(vk, render_extent(session.get_info())),
-        foveation(vk, images[0].image.info().extent, settings[0].encoder_name == encoder_videotoolbox)
+        pacer(U_TIME_1S_IN_NS / frame_rate)
 {
+	for (auto & slot: images)
+	{
+		slot.cmd_pool = vk.device.createCommandPool({
+		        .flags = vk::CommandPoolCreateFlagBits::eTransient,
+		        .queueFamilyIndex = vk.queue.family_index,
+		});
+		slot.cmd = std::move(vk.device.allocateCommandBuffers({.commandPool = *slot.cmd_pool, .commandBufferCount = 1})[0]);
+		slot.query_pool = vk.device.createQueryPool({
+		        .queryType = vk::QueryType::eTimestamp,
+		        .queryCount = 3,
+		});
+	}
+
 	struct comp_base * c_base = this;
 	// Ensure we can safely cast pointers
 	assert(intptr_t(&base) == intptr_t(this));
@@ -940,7 +988,7 @@ xrt_system_compositor_info compositor::sys_info() const
 	        .view_types = {
 	                XRT_VIEW_TYPE_STEREO,
 	        },
-	        .max_layers = squasher.max_layers(prop.properties),
+	        .max_layers = images[0].squasher.max_layers(prop.properties),
 	        .supported_blend_modes = {
 	                XRT_BLEND_MODE_OPAQUE,
 	                XRT_BLEND_MODE_ALPHA_BLEND,
@@ -974,7 +1022,8 @@ void compositor::set_framerate(float hz)
 
 void compositor::update_foveation(const from_headset::foveation & packet)
 {
-	foveation.update_foveation(packet);
+	for (auto & slot: images)
+		slot.foveation.update_foveation(packet);
 }
 
 void compositor::resume()
