@@ -27,22 +27,49 @@
 #include "wivrn_ipc.h"
 #include "wivrn_sockets.h"
 
+#if defined(_WIN32)
+using accept_pollfd = WSAPOLLFD;
+
+static int
+poll_accept_fds(accept_pollfd * fds, size_t count, int timeout_ms)
+{
+	return WSAPoll(fds, static_cast<ULONG>(count), timeout_ms);
+}
+#else
+#include <fcntl.h>
 #include <sys/poll.h>
+using accept_pollfd = pollfd;
+
+static int
+poll_accept_fds(accept_pollfd * fds, size_t count, int timeout_ms)
+{
+	return poll(fds, count, timeout_ms);
+}
+#endif
+
+extern "C" { native_socket_t headset_listen_socket = invalid_socket_handle; }
 
 std::unique_ptr<wivrn::TCP> wivrn::accept_connection(wivrn_session & cnx, std::stop_token stop, std::function<void(wivrn_session &)> tick)
 {
 	wivrn_ipc_socket_monado->send(from_monado::headset_disconnected{});
 
-	wivrn::TCPListener listener(configuration().port);
+	wivrn::TCPListener listener;
+	native_socket_t listen_fd = headset_listen_socket;
+	if (listen_fd == invalid_socket_handle)
+	{
+		listener = wivrn::TCPListener(configuration().port);
+		listen_fd = listener.get_fd();
+	}
 
-	pollfd fds[2]{
-	        {.fd = listener.get_fd(), .events = POLLIN},
-	        {.fd = wivrn_ipc_socket_monado->get_fd(), .events = POLLIN},
-	};
+	accept_pollfd fds[2]{};
+	fds[0].fd = static_cast<decltype(accept_pollfd{}.fd)>(listen_fd);
+	fds[0].events = POLLIN;
+	fds[1].fd = static_cast<decltype(accept_pollfd{}.fd)>(wivrn_ipc_socket_monado->get_fd());
+	fds[1].events = POLLIN;
 
 	while (not stop.stop_requested())
 	{
-		if (poll(fds, std::size(fds), 100) < 0)
+		if (poll_accept_fds(fds, std::size(fds), 100) < 0)
 		{
 			perror("poll");
 			return {};
@@ -51,7 +78,17 @@ std::unique_ptr<wivrn::TCP> wivrn::accept_connection(wivrn_session & cnx, std::s
 		if (fds[0].revents & POLLIN)
 		{
 			wivrn_ipc_socket_monado->send(from_monado::headset_connected{});
-			return std::make_unique<wivrn::TCP>(listener.accept().first);
+			sockaddr_in6 addr{};
+			socklen_t addrlen = sizeof(addr);
+			native_socket_t fd = ::accept(listen_fd, (sockaddr *)&addr, &addrlen);
+			if (fd == invalid_socket_handle)
+#if defined(_WIN32)
+				throw std::system_error{WSAGetLastError(), std::system_category()};
+#else
+				throw std::system_error{errno, std::generic_category()};
+			fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
+			return std::make_unique<wivrn::TCP>(fd);
 		}
 
 		if (fds[1].revents & POLLIN)

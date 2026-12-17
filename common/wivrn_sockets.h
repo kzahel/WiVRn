@@ -25,13 +25,65 @@
 #include <atomic>
 #include <cassert>
 #include <exception>
-#include <fcntl.h>
 #include <memory>
 #include <mutex>
-#include <netinet/ip.h>
 #include <span>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
+using ssize_t = SSIZE_T;
+using native_socket_t = SOCKET;
+inline constexpr native_socket_t invalid_socket_handle = INVALID_SOCKET;
+
+struct iovec
+{
+	void * iov_base;
+	size_t iov_len;
+};
+
+struct msghdr
+{
+	void * msg_name;
+	int msg_namelen;
+	iovec * msg_iov;
+	size_t msg_iovlen;
+	void * msg_control;
+	size_t msg_controllen;
+	int msg_flags;
+};
+
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
+#ifndef MSG_DONTWAIT
+#define MSG_DONTWAIT 0x40
+#endif
+#else
+#include <fcntl.h>
+#include <netinet/ip.h>
+
+using native_socket_t = int;
+inline constexpr native_socket_t invalid_socket_handle = -1;
+#endif
+
+#if defined(__APPLE__) || defined(_WIN32)
+struct mmsghdr
+{
+	msghdr msg_hdr;
+	unsigned int msg_len;
+};
+#endif
 
 namespace wivrn
 {
@@ -65,29 +117,29 @@ static_assert(index_of_type<float, int, float>::value == 1);
 class fd_base
 {
 protected:
-	int fd = -1;
+	native_socket_t fd = invalid_socket_handle;
 
 	fd_base(const fd_base &) = delete;
 
 public:
 	fd_base() = default;
-	fd_base(int fd) :
+	fd_base(native_socket_t fd) :
 	        fd{fd} {}
 	fd_base(fd_base &&);
 	fd_base & operator=(fd_base &&);
 	~fd_base();
 
-	int get_fd() const
+	native_socket_t get_fd() const
 	{
 		return fd;
 	}
 
 	operator bool() const
 	{
-		return fd != -1;
+		return fd != invalid_socket_handle;
 	}
 
-	operator int() const
+	operator native_socket_t() const
 	{
 		return fd;
 	}
@@ -110,7 +162,7 @@ class UDP : public fd_base
 
 public:
 	UDP();
-	explicit UDP(int fd);
+	explicit UDP(native_socket_t fd);
 
 	deserialization_packet receive_raw();
 	deserialization_packet receive_pending();
@@ -121,6 +173,7 @@ public:
 	void connect(sockaddr_in6 address);
 	void connect(sockaddr_in address);
 	void bind(sockaddr_in6 address);
+	void bind(sockaddr_in address);
 	void subscribe_multicast(in6_addr address);
 	void unsubscribe_multicast(in6_addr address);
 	void set_receive_buffer_size(int size);
@@ -146,7 +199,7 @@ public:
 	TCP() = default;
 	TCP(sockaddr_in6 address);
 	TCP(sockaddr_in address);
-	explicit TCP(int fd);
+	explicit TCP(native_socket_t fd);
 
 	deserialization_packet receive_raw();
 	deserialization_packet receive_pending();
@@ -158,6 +211,8 @@ public:
 
 using UnixDatagram = UDP;
 
+std::pair<UDP, UDP> make_local_datagram_pair();
+
 class TCPListener : public fd_base
 {
 public:
@@ -167,13 +222,15 @@ public:
 	template <typename T = TCP>
 	std::pair<T, sockaddr_in6> accept()
 	{
-		assert(fd != -1);
+		assert(fd != invalid_socket_handle);
 		sockaddr_in6 addr{};
 		socklen_t addrlen = sizeof(addr);
 
-		int fd2 = ::accept(fd, (sockaddr *)&addr, &addrlen);
+		native_socket_t fd2 = ::accept(fd, (sockaddr *)&addr, &addrlen);
+#if !defined(_WIN32)
 		fcntl(fd, F_SETFD, FD_CLOEXEC);
-		if (fd2 < 0)
+#endif
+		if (fd2 == invalid_socket_handle)
 			throw std::system_error{errno, std::generic_category()};
 
 		return {T{fd2}, addr};
