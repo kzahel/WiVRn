@@ -63,6 +63,14 @@ throw_last_socket_error()
 	throw std::system_error(last_socket_error(), std::system_category());
 }
 
+// Socket constructors must not close fd themselves on failure: the fd_base
+// subobject is already constructed and closes it while the exception unwinds.
+[[noreturn]] void
+throw_last_socket_error(const std::string & what)
+{
+	throw std::system_error(last_socket_error(), std::system_category(), what);
+}
+
 void
 close_socket(native_socket_t fd)
 {
@@ -124,17 +132,6 @@ void
 set_errno_from_wsa(int error)
 {
 	errno = map_wsa_error_to_errno(error);
-}
-
-void
-ensure_socket_runtime()
-{
-	static std::once_flag once;
-	std::call_once(once, []() {
-		WSADATA data{};
-		if (const int error = WSAStartup(MAKEWORD(2, 2), &data))
-			throw std::system_error(error, std::system_category(), "WSAStartup");
-	});
 }
 
 void
@@ -413,11 +410,22 @@ wivrn::fd_base::~fd_base()
 		close_socket(fd);
 }
 
+#if defined(_WIN32)
+wivrn::socket_runtime::socket_runtime()
+{
+	WSADATA data{};
+	if (const int error = WSAStartup(MAKEWORD(2, 2), &data))
+		throw std::system_error(error, std::system_category(), "WSAStartup");
+}
+
+wivrn::socket_runtime::~socket_runtime()
+{
+	WSACleanup();
+}
+#endif
+
 wivrn::UDP::UDP()
 {
-#if defined(_WIN32)
-	ensure_socket_runtime();
-#endif
 	fd = socket(AF_INET6, SOCK_DGRAM, 0);
 	if (fd == invalid_socket_handle)
 		throw_last_socket_error();
@@ -465,10 +473,7 @@ void wivrn::UDP::subscribe_multicast(in6_addr address)
 	subscribe.ipv6mr_multiaddr = address;
 
 	if (set_socket_option(fd, IPPROTO_IPV6, IPV6_ADD_MEMBERSHIP, subscribe) < 0)
-	{
-		close_socket(fd);
 		throw_last_socket_error();
-	}
 }
 
 void wivrn::UDP::unsubscribe_multicast(in6_addr address)
@@ -479,10 +484,7 @@ void wivrn::UDP::unsubscribe_multicast(in6_addr address)
 	subscribe.ipv6mr_multiaddr = address;
 
 	if (set_socket_option(fd, IPPROTO_IPV6, IPV6_DROP_MEMBERSHIP, subscribe) < 0)
-	{
-		close_socket(fd);
 		throw_last_socket_error();
-	}
 }
 
 void wivrn::UDP::set_receive_buffer_size(int size)
@@ -506,10 +508,7 @@ void wivrn::TCP::init()
 {
 	int nodelay = 1;
 	if (set_socket_option(fd, IPPROTO_TCP, TCP_NODELAY, nodelay) < 0)
-	{
-		close_socket(fd);
 		throw_last_socket_error();
-	}
 
 	mutex = std::make_unique<std::mutex>();
 }
@@ -523,9 +522,6 @@ wivrn::TCP::TCP(native_socket_t fd)
 
 wivrn::TCP::TCP(sockaddr_in6 sa)
 {
-#if defined(_WIN32)
-	ensure_socket_runtime();
-#endif
 	fd = socket(AF_INET6, SOCK_STREAM, 0);
 	if (fd == invalid_socket_handle)
 		throw_last_socket_error();
@@ -535,38 +531,26 @@ wivrn::TCP::TCP(sockaddr_in6 sa)
 	set_close_on_exec(fd);
 
 	if (connect(fd, (sockaddr *)&sa, sizeof(sa)) < 0)
-	{
-		close_socket(fd);
 		throw_last_socket_error();
-	}
 
 	init();
 }
 
 wivrn::TCP::TCP(sockaddr_in sa)
 {
-#if defined(_WIN32)
-	ensure_socket_runtime();
-#endif
 	fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd == invalid_socket_handle)
 		throw_last_socket_error();
 	set_close_on_exec(fd);
 
 	if (connect(fd, (sockaddr *)&sa, sizeof(sa)) < 0)
-	{
-		close_socket(fd);
 		throw_last_socket_error();
-	}
 
 	init();
 }
 
 wivrn::TCPListener::TCPListener(int port)
 {
-#if defined(_WIN32)
-	ensure_socket_runtime();
-#endif
 	fd = socket(AF_INET6, SOCK_STREAM, 0);
 
 	if (fd == invalid_socket_handle)
@@ -588,11 +572,7 @@ wivrn::TCPListener::TCPListener(int port)
 	int reuse_addr = 1;
 	if (set_socket_option(fd, SOL_SOCKET, SO_REUSEADDR, reuse_addr) < 0)
 #endif
-	{
-		const int error = last_socket_error();
-		close_socket(fd);
-		throw std::system_error(error, std::system_category());
-	}
+		throw_last_socket_error("TCP listener socket option");
 
 	sockaddr_in6 addr{};
 	addr.sin6_family = AF_INET6;
@@ -600,19 +580,11 @@ wivrn::TCPListener::TCPListener(int port)
 	addr.sin6_addr = in6addr_any;
 
 	if (bind(fd, (sockaddr *)&addr, sizeof(addr)) < 0)
-	{
-		const int error = last_socket_error();
-		close_socket(fd);
-		throw std::system_error(error, std::system_category(), "bind TCP port " + std::to_string(port));
-	}
+		throw_last_socket_error("bind TCP port " + std::to_string(port));
 
 	int backlog = 1;
 	if (listen(fd, backlog) < 0)
-	{
-		const int error = last_socket_error();
-		close_socket(fd);
-		throw std::system_error(error, std::system_category(), "listen on TCP port " + std::to_string(port));
-	}
+		throw_last_socket_error("listen on TCP port " + std::to_string(port));
 }
 
 std::pair<wivrn::deserialization_packet, sockaddr_in6> wivrn::UDP::receive_from_raw()
@@ -1098,7 +1070,8 @@ std::pair<wivrn::UDP, wivrn::UDP> wivrn::make_local_datagram_pair()
 	set_close_on_exec(fds[1]);
 	return {UDP{fds[0]}, UDP{fds[1]}};
 #else
-	ensure_socket_runtime();
+	// Keeps Winsock initialised for the raw socket() calls below.
+	socket_runtime runtime;
 
 	SOCKET first_fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (first_fd == INVALID_SOCKET)

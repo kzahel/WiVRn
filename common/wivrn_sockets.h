@@ -114,8 +114,32 @@ struct index_of_type<T, T2, Ts...> : std::integral_constant<size_t, 1 + index_of
 static_assert(index_of_type<int, int, float>::value == 0);
 static_assert(index_of_type<float, int, float>::value == 1);
 
+#if defined(_WIN32)
+// Reference to the process Winsock runtime: WSAStartup on construction and the
+// matching WSACleanup on destruction (Winsock reference-counts the pair).
+// Every socket object holds one, so Winsock stays initialised exactly as long
+// as a WiVRn socket exists and an unloaded runtime DLL leaves no reference.
+class socket_runtime
+{
+public:
+	socket_runtime();
+	socket_runtime(const socket_runtime &) :
+	        socket_runtime() {}
+	socket_runtime & operator=(const socket_runtime &)
+	{
+		return *this;
+	}
+	~socket_runtime();
+};
+#endif
+
 class fd_base
 {
+#if defined(_WIN32)
+	// Constructed before any derived constructor creates a socket.
+	socket_runtime runtime;
+#endif
+
 protected:
 	native_socket_t fd = invalid_socket_handle;
 
