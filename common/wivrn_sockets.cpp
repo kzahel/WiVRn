@@ -589,8 +589,8 @@ wivrn::TCPListener::TCPListener(int port)
 
 std::pair<wivrn::deserialization_packet, sockaddr_in6> wivrn::UDP::receive_from_raw()
 {
-	sockaddr_in6 addr;
-	socklen_t addrlen = sizeof(addr);
+	sockaddr_storage sender{};
+	socklen_t sender_len = sizeof(sender);
 
 #if defined(_WIN32) || defined(__APPLE__)
 	// Windows FIONREAD reports every queued byte rather than the next datagram
@@ -599,7 +599,7 @@ std::pair<wivrn::deserialization_packet, sockaddr_in6> wivrn::UDP::receive_from_
 	// fits any UDP payload instead.
 	constexpr size_t size = 65536;
 #else
-	ssize_t size = recvfrom(fd, nullptr, 0, MSG_PEEK | MSG_TRUNC, (sockaddr *)&addr, &addrlen);
+	ssize_t size = recvfrom(fd, nullptr, 0, MSG_PEEK | MSG_TRUNC, nullptr, nullptr);
 	if (size < 0)
 		throw_last_socket_error();
 #endif
@@ -609,9 +609,34 @@ std::pair<wivrn::deserialization_packet, sockaddr_in6> wivrn::UDP::receive_from_
 #else
 	std::shared_ptr<uint8_t[]> buffer(new uint8_t[size]);
 #endif
-	ssize_t received = recvfrom(fd, reinterpret_cast<char *>(buffer.get()), static_cast<int>(size), 0, (sockaddr *)&addr, &addrlen);
+	ssize_t received = recvfrom(fd, reinterpret_cast<char *>(buffer.get()), static_cast<int>(size), 0, (sockaddr *)&sender, &sender_len);
 	if (received < 0)
 		throw_last_socket_error();
+
+	sockaddr_in6 addr{};
+	if (sender.ss_family == AF_INET && sender_len >= sizeof(sockaddr_in))
+	{
+		// Darwin can return AF_INET for an IPv4 datagram on a dual-stack
+		// socket. Normalize it to match the mapped TCP peer address.
+		sockaddr_in ipv4;
+		memcpy(&ipv4, &sender, sizeof(ipv4));
+#if defined(__APPLE__)
+		addr.sin6_len = sizeof(addr);
+#endif
+		addr.sin6_family = AF_INET6;
+		addr.sin6_port = ipv4.sin_port;
+		addr.sin6_addr.s6_addr[10] = 0xff;
+		addr.sin6_addr.s6_addr[11] = 0xff;
+		memcpy(&addr.sin6_addr.s6_addr[12], &ipv4.sin_addr, sizeof(ipv4.sin_addr));
+	}
+	else if (sender.ss_family == AF_INET6 && sender_len >= sizeof(addr))
+	{
+		memcpy(&addr, &sender, sizeof(addr));
+	}
+	else
+	{
+		throw std::runtime_error("Invalid UDP sender address");
+	}
 
 	std::span message{buffer.get(), (size_t)received};
 
