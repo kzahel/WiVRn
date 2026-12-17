@@ -19,7 +19,6 @@
 #include "audio_coreaudio.h"
 
 #include "audio_pcm_sender.h"
-#include "driver/wivrn_session.h"
 #include "util/u_logging.h"
 
 #import <CoreGraphics/CGWindow.h>
@@ -28,8 +27,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <mutex>
 #include <semaphore>
+#include <type_traits>
 #include <vector>
 
 namespace wivrn::coreaudio
@@ -67,7 +68,6 @@ class device : public audio_device
 {
 public:
 	device(const wivrn::from_headset::headset_info_packet & info, wivrn_session & session) :
-	        session(session),
 	        speaker_sender(session, info.speaker->sample_rate, info.speaker->num_channels)
 	{
 		desc.speaker = {
@@ -82,11 +82,6 @@ public:
 	~device() override
 	{
 		pause();
-	}
-
-	to_headset::audio_stream_description description() const override
-	{
-		return desc;
 	}
 
 	void process_mic_data(wivrn::audio_data &&) override
@@ -119,8 +114,7 @@ public:
 			}
 			running = true;
 		}
-		speaker_sender.resume();
-		session.send_control(description());
+		speaker_sender.resume(desc);
 	}
 
 	void handle_audio_sample(CMSampleBufferRef sample_buffer)
@@ -168,8 +162,8 @@ public:
 		if (status != noErr)
 			return;
 
-		if (block_buffer)
-			CFRelease(block_buffer);
+		const std::unique_ptr<std::remove_pointer_t<CMBlockBufferRef>, decltype(&CFRelease)>
+		        retained_samples(block_buffer, CFRelease);
 
 		size_t samples = size_t(frames) * asbd->mChannelsPerFrame;
 		thread_local std::vector<int16_t> converted;
@@ -242,7 +236,6 @@ public:
 
 private:
 	to_headset::audio_stream_description desc;
-	wivrn_session & session;
 	audio_pcm_sender speaker_sender;
 	std::mutex state_mutex;
 	bool running = false;

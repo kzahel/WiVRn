@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <utility>
 
 namespace
 {
@@ -68,8 +69,9 @@ void wivrn::audio_pcm_sender::pause()
 	read_offset = 0;
 }
 
-void wivrn::audio_pcm_sender::resume()
+void wivrn::audio_pcm_sender::resume(to_headset::audio_stream_description description)
 {
+	session.send_control(std::move(description));
 	std::lock_guard lock(mutex);
 	paused = false;
 	cv.notify_one();

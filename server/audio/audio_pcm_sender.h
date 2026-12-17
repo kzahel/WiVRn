@@ -29,6 +29,10 @@
 namespace wivrn
 {
 class wivrn_session;
+namespace to_headset
+{
+struct audio_stream_description;
+}
 
 // Packetizes captured PCM into fixed-size low-latency audio_data packets so
 // platform backends only need to provide interleaved S16 samples.
@@ -40,7 +44,7 @@ public:
 
 	void push_pcm_s16(std::span<const uint8_t> pcm);
 	void pause();
-	void resume();
+	void resume(to_headset::audio_stream_description description);
 
 private:
 	void run(std::stop_token stop_token);
