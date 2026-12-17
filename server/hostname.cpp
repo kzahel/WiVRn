@@ -1,13 +1,35 @@
 #include "hostname.h"
+#include "wivrn_config.h"
 #include <limits.h>
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 
 #include "util/u_logging.h"
 
+#if WIVRN_USE_DBUS_CONTROL
 #include <gio/gio.h>
+#endif
+
+#ifndef HOST_NAME_MAX
+#ifdef MAXHOSTNAMELEN
+#define HOST_NAME_MAX MAXHOSTNAMELEN
+#else
+#define HOST_NAME_MAX 256
+#endif
+#endif
 
 static std::string _hostname()
 {
+#if WIVRN_USE_DBUS_CONTROL
 	GError * error = NULL;
 	GDBusConnection * con = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, &error);
 
@@ -58,11 +80,22 @@ static std::string _hostname()
 
 		g_object_unref(con);
 	}
+#endif
 
-	char buf[HOST_NAME_MAX];
+	char buf[HOST_NAME_MAX]{};
+#if defined(_WIN32)
+	DWORD size = sizeof(buf);
+	if (GetComputerNameExA(ComputerNameDnsHostname, buf, &size) != 0 && buf[0] != '\0')
+		return buf;
+
+	size = sizeof(buf);
+	if (GetComputerNameA(buf, &size) != 0 && buf[0] != '\0')
+		return buf;
+#else
 	int code = gethostname(buf, sizeof(buf));
 	if (code == 0)
 		return buf;
+#endif
 
 	U_LOG_W("Failed to get hostname");
 	return "no-hostname";

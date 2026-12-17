@@ -5,6 +5,9 @@
 #include <map>
 #include <vector>
 
+#include "wivrn_config.h"
+
+#if WIVRN_USE_UINPUT
 #include <linux/uinput.h>
 
 class wivrn_uinput
@@ -41,3 +44,14 @@ private:
 	wivrn::fd_base gamepad_fd;
 	std::map<int16_t, ff_effect> ff_effects;
 };
+
+#else
+class wivrn_uinput
+{
+public:
+	void handle_input(wivrn::from_headset::hid::input &) {}
+	void handle_gamepad(const wivrn::from_headset::inputs &) {}
+	void destroy_gamepad() {}
+	std::vector<wivrn::to_headset::haptics> read_rumble() { return {}; }
+};
+#endif

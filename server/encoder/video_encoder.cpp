@@ -44,6 +44,9 @@
 #include "video_encoder_vulkan_h265.h"
 #endif
 #include "video_encoder_raw.h"
+#if WIVRN_USE_VIDEOTOOLBOX
+#include "video_encoder_videotoolbox.h"
+#endif
 
 namespace wivrn
 {
@@ -155,6 +158,11 @@ std::unique_ptr<video_encoder> video_encoder::create(
 #endif
 	}
 
+#if WIVRN_USE_VIDEOTOOLBOX
+	if (settings.encoder_name == encoder_videotoolbox)
+		res = std::make_unique<video_encoder_videotoolbox>(wivrn_vk, settings, stream_idx);
+#endif
+
 	if (settings.encoder_name == encoder_raw)
 	{
 		res = std::make_unique<video_encoder_raw>(wivrn_vk, settings, stream_idx);
@@ -258,7 +266,7 @@ void video_encoder::encode(wivrn_session & cnx,
 
 	struct idle_setter
 	{
-		std::atomic_unsigned_lock_free & state;
+		atomic_state & state;
 		~idle_setter()
 		{
 			state = idle;
@@ -321,7 +329,7 @@ void video_encoder::SendData(std::span<uint8_t> data, bool end_of_frame, bool co
 	auto end = data.end();
 	while (begin != end)
 	{
-		const size_t payload_size = std::max(0z, max_payload_size - ssize_t(serialized_size(shard.view_info)));
+		const size_t payload_size = std::max<ssize_t>(0, max_payload_size - ssize_t(serialized_size(shard.view_info)));
 		auto next = std::min(end, begin + payload_size);
 		if (next == end)
 		{

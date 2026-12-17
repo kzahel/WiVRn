@@ -21,7 +21,11 @@
 #include "wivrn_session.h"
 
 #include "accept_connection.h"
+#include "wivrn_config.h"
+#if WIVRN_USE_APPLICATIONS
 #include "application.h"
+#endif
+#include <cstdio>
 #include "configuration.h"
 #include "driver/app_pacer.h"
 #include "driver/xrt_cast.h"
@@ -266,9 +270,10 @@ wivrn::wivrn_session::wivrn_session(std::unique_ptr<wivrn_connection> connection
 	if (auto system_name = get_info().system_name; !system_name.empty())
 	{
 		system_name += " on WiVRn";
-		strlcpy(xrt_system.base.properties.name, system_name.c_str(), std::size(xrt_system.base.properties.name));
+		std::snprintf(xrt_system.base.properties.name, std::size(xrt_system.base.properties.name), "%s", system_name.c_str());
 	}
 
+#if WIVRN_USE_UINPUT
 	if (conf.hid_forwarding)
 	{
 		try
@@ -285,6 +290,7 @@ wivrn::wivrn_session::wivrn_session(std::unique_ptr<wivrn_connection> connection
 			});
 		}
 	}
+#endif
 }
 
 wivrn_session::~wivrn_session()
@@ -902,6 +908,7 @@ void wivrn_session::operator()(from_headset::get_application_list && request)
 	        .variant = std::move(request.variant),
 	};
 
+	#if WIVRN_USE_APPLICATIONS
 	auto apps = list_applications();
 
 	for (const auto & [id, app]: apps)
@@ -943,6 +950,9 @@ void wivrn_session::operator()(from_headset::get_application_list && request)
 			}
 		}
 	}
+#else
+	send_control(std::move(response));
+#endif
 }
 
 void wivrn_session::operator()(const from_headset::start_app & request)

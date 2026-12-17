@@ -49,6 +49,7 @@ public:
 	struct image
 	{
 		std::atomic<bool> busy = false;
+		std::atomic<unsigned> encoders_pending = 0;
 		image_allocation image;
 		vk::raii::ImageView view_y;
 		vk::raii::ImageView view_cbcr;
@@ -104,8 +105,9 @@ private:
 #else
 	using status_type = std::atomic_int8_t;
 #endif
-	status_type encode_request{-1}; // id of the image to encode
-	std::jthread encoder_thread;
+	std::array<status_type, 3> encode_requests{-1, -1, -1};
+	std::array<std::jthread, 3> encoder_threads;
+	unsigned encoder_thread_count() const;
 
 	struct
 	{
@@ -160,7 +162,7 @@ private:
 
 	int acquire_image();
 
-	void encoder_work(std::stop_token);
+	void encoder_work(std::stop_token, unsigned worker);
 
 	void send_video_stream_description();
 

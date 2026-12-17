@@ -44,6 +44,7 @@ inline const char * encoder_nvenc = "nvenc";
 inline const char * encoder_vaapi = "vaapi";
 inline const char * encoder_x264 = "x264";
 inline const char * encoder_vulkan = "vulkan";
+inline const char * encoder_videotoolbox = "videotoolbox";
 inline const char * encoder_raw = "raw";
 
 class video_encoder
@@ -86,11 +87,16 @@ public:
 	const double bitrate_multiplier;
 
 private:
-	using state_t = std::atomic_unsigned_lock_free::value_type;
+	#ifdef __cpp_lib_atomic_lock_free_type_aliases
+	using atomic_state = std::atomic_unsigned_lock_free;
+#else
+	using atomic_state = std::atomic_uint8_t;
+#endif
+	using state_t = atomic_state::value_type;
 	static const state_t idle = 0;
 	static const state_t busy = 1;
 	static const state_t skip = 2;
-	std::array<std::atomic_unsigned_lock_free, num_slots> state = {idle, idle};
+	std::array<atomic_state, num_slots> state = {idle, idle};
 	uint8_t present_slot = 0;
 	uint8_t encode_slot = 0;
 

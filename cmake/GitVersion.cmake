@@ -1,9 +1,14 @@
+if (NOT GIT_WORK_TREE)
+	get_filename_component(GIT_WORK_TREE "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+endif()
+
 if (GIT_TAG AND (GIT_DESC OR GIT_COMMIT))
 	message(FATAL_ERROR "cannot use GIT_DESC or GIT_COMMIT when using GIT_TAG")
 endif()
 
 if (NOT (GIT_TAG OR GIT_DESC OR GIT_COMMIT))
 	execute_process(
+		WORKING_DIRECTORY "${GIT_WORK_TREE}"
 		COMMAND ${GIT_EXECUTABLE} describe --exact-match --tags
 		OUTPUT_VARIABLE GIT_TAG
 		OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -20,6 +25,7 @@ if (GIT_TAG)
 else()
 	if (NOT GIT_DESC)
 		execute_process(
+			WORKING_DIRECTORY "${GIT_WORK_TREE}"
 			COMMAND ${GIT_EXECUTABLE} describe --tags --always
 			OUTPUT_VARIABLE GIT_DESC
 			OUTPUT_STRIP_TRAILING_WHITESPACE
@@ -31,6 +37,7 @@ else()
 
 	if (NOT GIT_COMMIT)
 		execute_process(
+			WORKING_DIRECTORY "${GIT_WORK_TREE}"
 			COMMAND ${GIT_EXECUTABLE} rev-parse HEAD
 			OUTPUT_VARIABLE GIT_COMMIT
 		)

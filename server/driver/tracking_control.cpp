@@ -65,14 +65,15 @@ void wivrn::tracking_control::resolve(XrDuration frame_time, XrDuration latency)
 
 	wivrn::to_headset::tracking_control res{};
 
-	for (auto [device, req]: std::ranges::enumerate_view(reqs))
+	for (auto [device_index, req]: std::ranges::enumerate_view(reqs))
 	{
+		const auto device = magic_enum::enum_value<device_id>(device_index);
 		// Skip unset data
 		if (req.min_prediction > req.max_prediction)
 			continue;
 
 		XrDuration step = frame_time;
-		switch (device_id(device))
+		switch (device)
 		{
 			// High frequency, but not extrapolation
 			case device_id::EYE_GAZE:
@@ -97,7 +98,7 @@ void wivrn::tracking_control::resolve(XrDuration frame_time, XrDuration latency)
 			// Face tracking can't extrapolate
 			case device_id::FACE:
 				res.pattern.push_back({
-				        .device = device_id(device),
+				        .device = device,
 				        .prediction_ns = 0,
 				});
 				break;
@@ -105,13 +106,13 @@ void wivrn::tracking_control::resolve(XrDuration frame_time, XrDuration latency)
 				break;
 		}
 
-		req.min_prediction = std::clamp(req.min_prediction + latency, 0l, max_extrapolation_ns);
-		req.max_prediction = std::clamp(req.max_prediction + latency, 0l, max_extrapolation_ns);
+		req.min_prediction = std::clamp(req.min_prediction + latency, XrDuration{0}, max_extrapolation_ns);
+		req.max_prediction = std::clamp(req.max_prediction + latency, XrDuration{0}, max_extrapolation_ns);
 
 		for (int64_t t = req.min_prediction; t < req.max_prediction + step; t += step)
 		{
 			res.pattern.push_back({
-			        .device = device_id(device),
+			        .device = device,
 			        .prediction_ns = t,
 			});
 		}

@@ -33,6 +33,7 @@
 
 #include "driver/wivrn_session.h"
 #include "encoder/video_encoder.h"
+#include "wivrn_config.h"
 #include "inplace_vector.hpp"
 #include "utils/method.h"
 #include "utils/wivrn_trace.h"
@@ -107,8 +108,47 @@ std::array<vk::Format, 3> image_formats(int bit_depth)
 	throw std::runtime_error(std::format("Unsupported bit depth {}", bit_depth));
 }
 
-std::array<wivrn::compositor::image, 2> make_images(wivrn::vk_bundle & vk, vk::CommandPool command_pool, std::span<wivrn::encoder_settings> encoders)
+std::array<wivrn::compositor::image, 2> make_images(wivrn::vk_bundle & vk, std::span<wivrn::encoder_settings> encoders)
 {
+#if WIVRN_USE_VIDEOTOOLBOX
+	if (encoders[0].encoder_name == wivrn::encoder_videotoolbox)
+	{
+		auto make_rgba_image = [&] {
+			const VkExportMetalObjectCreateInfoEXT export_texture{
+			        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+			        .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT,
+			};
+			image_allocation image{
+			        vk.device,
+			        {
+			                .pNext = &export_texture,
+			                .imageType = vk::ImageType::e2D,
+			                .format = vk::Format::eR8G8B8A8Unorm,
+			                .extent = {encoders[0].width, encoders[0].height, 1},
+			                .mipLevels = 1,
+			                .arrayLayers = 3, // left, right, packed alpha
+			                .samples = vk::SampleCountFlagBits::e1,
+			                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc,
+			        },
+			        VmaAllocationCreateInfo{.usage = VMA_MEMORY_USAGE_AUTO},
+			        "VideoToolbox compositor RGBA image",
+			};
+			auto view = vk.device.createImageView({
+			        .image = vk::Image(image),
+			        .viewType = vk::ImageViewType::e2DArray,
+			        .format = vk::Format::eR8G8B8A8Unorm,
+			        .subresourceRange = {.aspectMask = vk::ImageAspectFlagBits::eColor, .levelCount = 1, .layerCount = 3},
+			});
+			return wivrn::compositor::image{
+			        .image{std::move(image)},
+			        .view_y{std::move(view)},
+			        .view_cbcr = nullptr,
+			};
+		};
+		return {make_rgba_image(), make_rgba_image()};
+	}
+#endif
+
 	auto formats = image_formats(encoders[0].bit_depth);
 
 	vk::StructureChain image_info{
@@ -282,7 +322,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 
 	U_LOG_IFL_D(log_level, "frame %ld commit %d layers", frame.rendering.id, layer_accum.layer_count);
 
-	if (encode_request >= 0 // encoders have not picked up the previous frame
+	if (std::ranges::any_of(encode_requests, [](const auto & request) { return request.load() >= 0; })
 	    or not session.connected() or not session.get_offset())
 	{
 		comp_frame_clear_locked(&frame.rendering);
@@ -460,7 +500,9 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	const vk::SemaphoreSubmitInfo sem_info{
 	        .semaphore = *sem,
 	        .value = ++sem_value,
-	        .stageMask = vk::PipelineStageFlagBits2::eComputeShader,
+	        .stageMask = settings[0].encoder_name == encoder_videotoolbox
+	                             ? vk::PipelineStageFlagBits2::eAllCommands
+	                             : vk::PipelineStageFlagBits2::eComputeShader,
 	};
 
 	{
@@ -489,9 +531,15 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		        info.frame_id);
 	}
 
-	[[maybe_unused]] auto j = encode_request.exchange(i);
-	encode_request.notify_all();
-	assert(j == -1);
+	const unsigned threads = encoder_thread_count();
+	const unsigned active = threads == 3 && !view_info.alpha ? 2 : threads;
+	images[i].encoders_pending = active;
+	for (unsigned worker = 0; worker < active; ++worker)
+	{
+		[[maybe_unused]] const auto previous = encode_requests[worker].exchange(i);
+		assert(previous == -1);
+		encode_requests[worker].notify_one();
+	}
 
 #ifdef XRT_FEATURE_RENDERDOC
 	if (auto r = renderdoc())
@@ -609,36 +657,43 @@ int compositor::acquire_image()
 	return -1;
 }
 
-void compositor::encoder_work(std::stop_token tok)
+unsigned compositor::encoder_thread_count() const
 {
-	while (not tok.stop_requested())
+	return settings[0].encoder_name == encoder_videotoolbox ? 3 : 1;
+}
+
+void compositor::encoder_work(std::stop_token tok, unsigned worker)
+{
+	auto & request = encode_requests[worker];
+	while (!tok.stop_requested())
 	{
-		auto req = encode_request.exchange(-1);
-		if (req < 0)
-		{
-			encode_request.wait(req);
-			wivrn::trace::cpu_instant(wivrn::trace::cpu_track::compositor, "encoder_work wake", 0, 0);
-			continue;
-		}
+		request.wait(-1);
+		const auto req = request.exchange(-1);
+		if (req == -2)
+			return;
 
-		assert(req < images.size());
+		assert(req >= 0 && req < images.size());
 		auto & image = images[req];
+		wivrn::trace::scope trace_iter(wivrn::trace::cpu_track::compositor, worker, image.frame_index, "encoder_work iter");
 
-		wivrn::trace::scope trace_iter(wivrn::trace::cpu_track::compositor, 0, image.frame_index, "encoder_work iter");
-
+		auto encode = [&](video_encoder & encoder) {
+			if (encoder.stream_idx < 2 || image.view_info.alpha)
+				encoder.encode(session, image.view_info, image.frame_index);
+		};
 		try
 		{
-			for (auto & encoder: encoders)
-			{
-				if (encoder->stream_idx < 2 or image.view_info.alpha)
-					encoder->encode(session, image.view_info, image.frame_index);
-			}
+			if (encoder_thread_count() == 3)
+				encode(*encoders[worker]);
+			else
+				for (auto & encoder: encoders)
+					encode(*encoder);
 		}
-		catch (std::exception & e)
+		catch (const std::exception & e)
 		{
 			U_LOG_W("encode error: %s", e.what());
 		}
-		image.busy = false;
+		if (--image.encoders_pending == 0)
+			image.busy = false;
 	}
 }
 
@@ -685,13 +740,13 @@ compositor::compositor(wivrn_session & session) :
                                       .queryCount = 3,
                               }),
         settings(get_encoder_settings(vk, session)),
-        images{make_images(vk, cmd_pool, settings)},
+        images{make_images(vk, settings)},
         cmd{std::move(vk.device.allocateCommandBuffers({.commandPool = *cmd_pool, .commandBufferCount = 1})[0])},
         sem{make_semaphore(vk)},
         frame_rate(settings[0].fps),
         pacer(U_TIME_1S_IN_NS / frame_rate),
         squasher(vk, render_extent(session.get_info())),
-        foveation(vk, images[0].image.info().extent)
+        foveation(vk, images[0].image.info().extent, settings[0].encoder_name == encoder_videotoolbox)
 {
 	comp_base * c_base = this;
 	// Ensure we can safely cast pointers
@@ -708,6 +763,9 @@ compositor::compositor(wivrn_session & session) :
 	        vk.has_device_ext(VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME),
 	        std::get<vk::PhysicalDeviceVulkan12Features>(vk.feat).timelineSemaphore,
 	        true, // in Vulkan 1.2
+#ifdef __APPLE__
+	        vk.has_device_ext(VK_EXT_METAL_OBJECTS_EXTENSION_NAME),
+#endif
 	        vk.has_instance_ext(VK_EXT_DEBUG_UTILS_EXTENSION_NAME),
 	        log_level);
 	vk::detail::resultCheck(vk::Result(res), "vk_init_from_given");
@@ -728,7 +786,7 @@ compositor::compositor(wivrn_session & session) :
 	// main_queue->mutex: our own submissions must take the same lock.
 	vk::detail::resultCheck(vk::Result(vk_init_mutex(&c_base->vk)), "vk_init_mutex");
 	if (c_base->vk.main_queue)
-		vk.queue.mutex.share(c_base->vk.main_queue->mutex.mutex);
+		vk.queue.mutex.share(c_base->vk.main_queue->mutex);
 
 	{
 		comp_vulkan_formats formats{};
@@ -754,15 +812,22 @@ compositor::compositor(wivrn_session & session) :
 	u_var_add_f32_timing(this, &foveation_times.var, "foveation");
 
 	// Start the thread after everything is initialized
-	encoder_thread = std::jthread{[&](std::stop_token t) { encoder_work(t); }};
+	for (unsigned i = 0; i < encoder_thread_count(); ++i)
+		encoder_threads[i] = std::jthread{[this, i](std::stop_token t) { encoder_work(t, i); }};
 }
 
 compositor::~compositor()
 {
 	u_var_remove_root(this);
-	encoder_thread.request_stop();
-	encode_request = -2;
-	encode_request.notify_all();
+	for (unsigned i = 0; i < encoder_thread_count(); ++i)
+	{
+		encoder_threads[i].request_stop();
+		encode_requests[i] = -2;
+		encode_requests[i].notify_one();
+	}
+	for (unsigned i = 0; i < encoder_thread_count(); ++i)
+		encoder_threads[i].join();
+	vk.device.waitIdle();
 	comp_base * c_base = this;
 	comp_swapchain_shared_garbage_collect(&cscs);
 	comp_swapchain_shared_destroy(&cscs, &c_base->vk);

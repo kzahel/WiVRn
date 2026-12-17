@@ -27,7 +27,7 @@ add_library(wivrn-common STATIC EXCLUDE_FROM_ALL
     vk/vk_mem_alloc.cpp
 )
 
-if (WIVRN_BUILD_DASHBOARD OR WIVRN_BUILD_SERVER)
+if (WIVRN_BUILD_DASHBOARD OR (WIVRN_BUILD_SERVER_HOST_CORE AND WIVRN_USE_APPLICATIONS))
     add_library(wivrn-common-server STATIC EXCLUDE_FROM_ALL
         application.cpp
         utils/flatpak.cpp
@@ -79,3 +79,7 @@ endif()
 target_include_directories(wivrn-common-base PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(wivrn-common PUBLIC Boost::pfr OpenSSL::Crypto wivrn-external wivrn-common-base)
 target_compile_definitions(wivrn-common PUBLIC VULKAN_HPP_NO_STRUCT_CONSTRUCTORS)
+
+if(WIN32)
+    target_link_libraries(wivrn-common PUBLIC Ws2_32)
+endif()

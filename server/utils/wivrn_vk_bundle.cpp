@@ -20,7 +20,7 @@
 
 #include "util/u_debug.h"
 #include "util/u_logging.h"
-#include "wivrn-server_shaders.h"
+#include "wivrn-server-shaders_shaders.h"
 #include "wivrn_config.h"
 
 #include <format>
@@ -157,6 +157,9 @@ wivrn::vk_bundle::vk_bundle() :
 		};
 		// Optional extensions
 		std::set<const char *, strless> opt_instance_extensions = {
+#ifdef __APPLE__
+		        VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME,
+#endif
 		        VK_EXT_DEBUG_UTILS_EXTENSION_NAME,
 		};
 		for (auto & ext: vk_ctx.enumerateInstanceExtensionProperties())
@@ -168,6 +171,10 @@ wivrn::vk_bundle::vk_bundle() :
 		instance = vk::raii::Instance(
 		        vk_ctx,
 		        vk::InstanceCreateInfo{
+		                #ifdef __APPLE__
+		                .flags = has_instance_ext(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)
+		                                 ? vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR : vk::InstanceCreateFlags{},
+#endif
 		                .pApplicationInfo = &app_info,
 		                .enabledExtensionCount = uint32_t(instance_extensions.size()),
 		                .ppEnabledExtensionNames = instance_extensions.data(),
@@ -231,11 +238,24 @@ wivrn::vk_bundle::vk_bundle() :
 		        VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
 		        VK_KHR_EXTERNAL_SEMAPHORE_EXTENSION_NAME,
 		        VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
+#ifdef _WIN32
+		        VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,
+#elif defined(__APPLE__)
+		        VK_EXT_METAL_OBJECTS_EXTENSION_NAME,
+#else
 		        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+#endif
 		};
 		// Optional extensions
 		std::set<const char *, strless> opt_device_extensions = {
 		        // For Monado
+#ifdef _WIN32
+		        VK_KHR_EXTERNAL_FENCE_WIN32_EXTENSION_NAME,
+		        VK_KHR_EXTERNAL_SEMAPHORE_WIN32_EXTENSION_NAME,
+#endif
+#ifdef __APPLE__
+		        "VK_KHR_portability_subset",
+#endif
 		        VK_KHR_EXTERNAL_FENCE_FD_EXTENSION_NAME,
 		        VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME,
 		        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,

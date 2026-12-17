@@ -69,13 +69,13 @@ xrt_space_relation pose_list::interpolate(const xrt_space_relation & a, const xr
 
 xrt_space_relation pose_list::extrapolate(const xrt_space_relation & a, const xrt_space_relation & b, int64_t ta, int64_t tb, int64_t t)
 {
-	float h = (tb - ta) / 1.e9;
+	float h = (tb - ta) / 1.e9f;
 
 	xrt_space_relation res = t < ta ? a : b;
 
 	xrt_vec3 lin_vel = res.relation_flags & XRT_SPACE_RELATION_LINEAR_VELOCITY_VALID_BIT ? res.linear_velocity : (b.pose.position - a.pose.position) / h;
 
-	float dt = (t - tb) / 1.e9;
+	float dt = (t - tb) / 1.e9f;
 
 	res.pose.position = res.pose.position + lin_vel * dt;
 
@@ -193,13 +193,13 @@ void pose_list::add_sample(XrTime production_timestamp, XrTime timestamp, const 
 			        pose.pose.orientation.y,
 			        pose.pose.orientation.z};
 
-			Eigen::Quaternionf ω{
-			        0,
+			Eigen::Quaternionf angular_velocity{
+			        0.0f,
 			        pose.angular_velocity.x,
 			        pose.angular_velocity.y,
 			        pose.angular_velocity.z};
 
-			orientation.dy.emplace(0.5 * (ω * q).coeffs());
+			orientation.dy.emplace(0.5f * (angular_velocity * q).coeffs());
 		}
 	}
 
@@ -284,13 +284,13 @@ std::pair<XrTime, xrt_space_relation> pose_list::get_at(XrTime at_timestamp_ns)
 			        (*orientation.dy)[1],
 			        (*orientation.dy)[2],
 			        (*orientation.dy)[3]};
-			Eigen::Quaternionf half_ω = dq * q.conjugate();
+			Eigen::Quaternionf half_angular_velocity = dq * q.conjugate();
 
 			flags(XRT_SPACE_RELATION_ANGULAR_VELOCITY_VALID_BIT);
 			ret.angular_velocity = {
-			        2 * half_ω.x(),
-			        2 * half_ω.y(),
-			        2 * half_ω.z(),
+			        2 * half_angular_velocity.x(),
+			        2 * half_angular_velocity.y(),
+			        2 * half_angular_velocity.z(),
 			};
 		}
 	}

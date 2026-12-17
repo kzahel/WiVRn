@@ -1,6 +1,6 @@
 set(_THIS_MODULE_BASE_DIR "${CMAKE_CURRENT_LIST_DIR}")
 
-find_program(HEXDUMP hexdump REQUIRED)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 function(compile_glsl_aux shader_stage shader_name glsl_filename output target_env)
 
@@ -38,11 +38,10 @@ function(compile_glsl_aux shader_stage shader_name glsl_filename output target_e
     else()
         set(_spv "${SPV_FILE}-nopt")
     endif()
-    set(_format "/4 \"0x%02X, \"")
     add_custom_command(
         OUTPUT "${SPV_FILE}"
-        COMMAND "${HEXDUMP}" -ve "${_format}" ${_spv} > "${SPV_FILE}"
-        DEPENDS "${_spv}"
+        COMMAND Python3::Interpreter "${_THIS_MODULE_BASE_DIR}/embed_spirv.py" "${_spv}" "${SPV_FILE}"
+        DEPENDS "${_spv}" "${_THIS_MODULE_BASE_DIR}/embed_spirv.py"
         VERBATIM
     )
 

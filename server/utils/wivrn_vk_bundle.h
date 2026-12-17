@@ -22,7 +22,7 @@
 #include "vk/vk_allocator.h"
 #include <cstdint>
 #include <inplace_vector.hpp>
-#include <pthread.h>
+#include "os/os_threading.h"
 #include <type_traits>
 #include <vector>
 #include <vulkan/vulkan_raii.hpp>
@@ -63,36 +63,36 @@ uint64_t vk_handle(const T & handle)
 struct vk_bundle
 {
 	static const uint32_t api_version = VK_API_VERSION_1_3;
-	// Lockable that can be redirected to a pthread_mutex_t owned by monado,
+	// Lockable that can be redirected to an os_mutex owned by monado,
 	// so that all VkQueue submitters take the same lock.
 	class queue_mutex
 	{
-		pthread_mutex_t storage = PTHREAD_MUTEX_INITIALIZER;
-		pthread_mutex_t * mutex = &storage;
+		os_mutex storage{};
+		os_mutex * mutex = &storage;
 
 	public:
-		queue_mutex() = default;
+		queue_mutex() { os_mutex_init(&storage); }
 		queue_mutex(const queue_mutex &) = delete;
 		queue_mutex & operator=(const queue_mutex &) = delete;
 		~queue_mutex()
 		{
-			pthread_mutex_destroy(&storage);
+			os_mutex_destroy(&storage);
 		}
 		void lock()
 		{
-			pthread_mutex_lock(mutex);
+			os_mutex_lock(mutex);
 		}
 		bool try_lock()
 		{
-			return pthread_mutex_trylock(mutex) == 0;
+			return os_mutex_trylock(mutex) == 0;
 		}
 		void unlock()
 		{
-			pthread_mutex_unlock(mutex);
+			os_mutex_unlock(mutex);
 		}
 		// external must be initialized, not currently locked, and
 		// outlive the last lock()
-		void share(pthread_mutex_t & external)
+		void share(os_mutex & external)
 		{
 			mutex = &external;
 		}

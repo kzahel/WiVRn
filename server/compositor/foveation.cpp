@@ -110,9 +110,9 @@ vk::raii::PipelineLayout make_layout(wivrn::vk_bundle & vk, vk::DescriptorSetLay
 	return res;
 }
 
-std::array<vk::raii::Pipeline, 2> make_pipelines(wivrn::vk_bundle & vk, vk::PipelineLayout layout, int32_t alpha_width)
+std::array<vk::raii::Pipeline, 2> make_pipelines(wivrn::vk_bundle & vk, vk::PipelineLayout layout, int32_t alpha_width, bool rgba)
 {
-	auto shader = vk.load_shader("foveation");
+	auto shader = vk.load_shader(rgba ? "foveation_rgba" : "foveation");
 	auto spc = make_specialization_constants(alpha_width);
 	std::array res{
 	        vk::raii::Pipeline{
@@ -319,6 +319,14 @@ namespace wivrn
 
 void foveation::compute_params()
 {
+	if (rgba)
+	{
+		// Use an identity defoveation map with the VideoToolbox resample.
+		for (auto & view: params)
+			view = {{uint16_t(foveated_size.width)}, {uint16_t(foveated_size.height)}};
+		return;
+	}
+
 	for (size_t i = 0; i < 2; ++i)
 	{
 		const auto & fov = last.fovs[i];
@@ -343,8 +351,9 @@ void foveation::compute_params()
 	}
 }
 
-foveation::foveation(wivrn::vk_bundle & bundle, vk::Extent3D foveated_size) :
+foveation::foveation(wivrn::vk_bundle & bundle, vk::Extent3D foveated_size, bool rgba) :
         foveated_size(foveated_size),
+        rgba(rgba),
         gpu_buffer(
                 bundle.device,
                 {
@@ -359,7 +368,7 @@ foveation::foveation(wivrn::vk_bundle & bundle, vk::Extent3D foveated_size) :
         sampler(make_sampler(bundle)),
         ds_layout(make_ds_layout(bundle)),
         layout(make_layout(bundle, ds_layout)),
-        pipeline(make_pipelines(bundle, layout, foveated_size.width / 2)),
+        pipeline(make_pipelines(bundle, layout, foveated_size.width / 2, rgba)),
         descriptor_pool(make_ds_pool(bundle)),
         descriptor_set(bundle.device.allocateDescriptorSets(vk::DescriptorSetAllocateInfo{
                 .descriptorPool = descriptor_pool,
@@ -375,6 +384,12 @@ void foveation::update_foveation(const from_headset::foveation & packet)
 {
 	std::lock_guard lock(mutex);
 	foveation_angles = packet.angles;
+}
+
+static void fill_linear(std::span<uint32_t> boundaries, bool flip, size_t offset, size_t size, size_t count)
+{
+	for (size_t i = 0; i <= count; ++i)
+		boundaries[i] = offset + (flip ? count - i : i) * size / count;
 }
 
 static void fill_ubo(
@@ -463,12 +478,11 @@ void foveation::update_ubo(
 			offset = src_rect[view].offset.w;
 			extent = src_rect[view].extent.w;
 		}
-		fill_ubo(std::span(ubo.x + view * RENDER_FOVEATION_BUFFER_DIMENSIONS, RENDER_FOVEATION_BUFFER_DIMENSIONS),
-		         params[view].x,
-		         flip,
-		         offset,
-		         extent,
-		         foveated_size.width);
+		const auto x = std::span(ubo.x + view * RENDER_FOVEATION_BUFFER_DIMENSIONS, RENDER_FOVEATION_BUFFER_DIMENSIONS);
+		if (rgba)
+			fill_linear(x, flip, offset, extent, foveated_size.width);
+		else
+			fill_ubo(x, params[view].x, flip, offset, extent, foveated_size.width);
 
 		if (src_rect[view].extent.h < 0)
 		{
@@ -482,12 +496,11 @@ void foveation::update_ubo(
 			offset = src_rect[view].offset.h;
 			extent = src_rect[view].extent.h;
 		}
-		fill_ubo(std::span(ubo.y + view * RENDER_FOVEATION_BUFFER_DIMENSIONS, RENDER_FOVEATION_BUFFER_DIMENSIONS),
-		         params[view].y,
-		         flip,
-		         offset,
-		         extent,
-		         foveated_size.height);
+		const auto y = std::span(ubo.y + view * RENDER_FOVEATION_BUFFER_DIMENSIONS, RENDER_FOVEATION_BUFFER_DIMENSIONS);
+		if (rgba)
+			fill_linear(y, flip, offset, extent, foveated_size.height);
+		else
+			fill_ubo(y, params[view].y, flip, offset, extent, foveated_size.height);
 	}
 	vmaCopyMemoryToAllocation(vk_allocator::instance(), &ubo, gpu_buffer, 0, sizeof(ubo));
 	std::memcpy(gpu_buffer.data<ubo_data>(), &ubo, sizeof(ubo));
@@ -564,7 +577,7 @@ std::array<to_headset::foveation_parameter, 2> foveation::foveate(
 	        },
 	};
 
-	device.updateDescriptorSets(writes, {});
+	device.updateDescriptorSets(vk::ArrayProxy<const vk::WriteDescriptorSet>(rgba ? 3 : 4, writes.data()), {});
 
 	cmd.bindPipeline(vk::PipelineBindPoint::eCompute, *pipeline[alpha]);
 	cmd.bindDescriptorSets(vk::PipelineBindPoint::eCompute, *layout, 0, descriptor_set, {});

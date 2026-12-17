@@ -21,21 +21,13 @@
 // SPDX-License-Identifier: BSL-1.0
 
 #version 460
+#extension GL_GOOGLE_include_directive: require
 #extension GL_KHR_shader_subgroup_basic: require
 #extension GL_KHR_shader_subgroup_shuffle_relative: require
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-#define MAX_DIM 4097
-#define MAX_SAMPLES 4
-
-layout(set = 0, binding = 0) uniform sampler2D source[2];
-layout(set = 0, binding = 1, std430) buffer restrict Config
-{
-	// foveation parameters
-	uint x[2*MAX_DIM];
-	uint y[2*MAX_DIM];
-} ubo;
+#include "foveation_sample.inc.glsl"
 
 layout(set = 0, binding = 2) uniform writeonly restrict image2DArray luma;
 layout(set = 0, binding = 3) uniform writeonly restrict image2DArray chroma;
@@ -51,24 +43,6 @@ const mat3 color_space = mat3(
 vec3 rgb_to_ycbcr(vec3 color)
 {
 	return transpose(color_space) * color + vec3(0, 0.5, 0.5);
-}
-
-float from_linear_to_srgb_channel(float value)
-{
-	if (value < 0.0031308) {
-		return 12.92 * value;
-	} else {
-		return 1.055 * pow(value, 1.0 / 2.4) - 0.055;
-	}
-}
-
-vec3 from_linear_to_srgb(vec3 linear_rgb)
-{
-	return vec3(
-		from_linear_to_srgb_channel(linear_rgb.r),
-		from_linear_to_srgb_channel(linear_rgb.g),
-		from_linear_to_srgb_channel(linear_rgb.b)
-	);
 }
 
 uint ABfe(uint src,uint off,uint bits){return bitfieldExtract(src,int(off),int(bits));}
@@ -103,30 +77,7 @@ void main()
 	uint iy = gl_WorkGroupID.y * gl_WorkGroupSize.y + ARmpRed8x8_y(id);
 	uint ix = gl_WorkGroupID.x * gl_WorkGroupSize.x + ARmpRed8x8_x(id);
 
-	uint ymin = ubo.y[MAX_DIM * iz + iy];
-	uint ymax = ubo.y[MAX_DIM * iz + iy + 1];
-	if (ymin > ymax)
-	{
-		uint tmp = ymin;
-		ymin = ymax;
-		ymax = tmp;
-	}
-
-	uint xmin = ubo.x[MAX_DIM * iz + ix];
-	uint xmax = ubo.x[MAX_DIM * iz + ix + 1];
-
-	uint xstep = (xmax - xmin + MAX_SAMPLES - 1) / MAX_SAMPLES;
-	uint ystep = (ymax - ymin + MAX_SAMPLES - 1) / MAX_SAMPLES;
-
-	vec4 colour = vec4(0);
-	uint count = 0;
-	for (uint y = ymin ; y < ymax; y += ystep) {
-		for (uint x = xmin ; x < xmax; x += xstep) {
-			colour += texelFetch(source[iz], ivec2(x, y), 0);
-			++count;
-		}
-	}
-	colour /= max(count, 1);
+	vec4 colour = sample_foveated(ix, iy, iz);
 	colour.xyz = rgb_to_ycbcr(from_linear_to_srgb(colour.rgb));
 
 	imageStore(luma, ivec3(ix, iy, iz), vec4(colour.x));

@@ -26,6 +26,11 @@ std::filesystem::path xdg_config_home()
 	if (const char * xdg_config_home = std::getenv("XDG_CONFIG_HOME"))
 		return xdg_config_home;
 
+#ifdef _WIN32
+	if (const char * appdata = std::getenv("APPDATA"); appdata and *appdata)
+		return appdata;
+#endif
+
 	if (const char * home = std::getenv("HOME"))
 		return std::filesystem::path(home) / ".config";
 

@@ -239,6 +239,12 @@ public:
 				codecs.push_back(capability.codec);
 		}
 
+#if WIVRN_USE_VIDEOTOOLBOX
+		if ((config.name.empty() or config.name == encoder_videotoolbox) and
+		    std::ranges::contains(codecs, video_codec::h264))
+			return {encoder_videotoolbox, video_codec::h264};
+#endif
+
 #if WIVRN_USE_VULKAN_ENCODE
 		if (config.name.empty() or config.name == encoder_vulkan)
 		{
@@ -323,6 +329,20 @@ std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle & bundle, 
 		if (i == 2) // alpha channel
 			dst.height /= 2;
 	}
+
+#if WIVRN_USE_VIDEOTOOLBOX
+	const auto vt_streams = std::ranges::count(res, encoder_videotoolbox, &encoder_settings::encoder_name);
+	if (vt_streams != 0)
+	{
+		if (vt_streams != res.size())
+			throw std::runtime_error("VideoToolbox requires the same RGBA input format for all three streams");
+
+		for (auto & encoder: res)
+			encoder.bit_depth = 8;
+		split_bitrate(res, settings.bitrate_bps);
+		return res;
+	}
+#endif
 
 	auto bit_depth = config.bit_depth ? config.bit_depth : info.bit_depth;
 

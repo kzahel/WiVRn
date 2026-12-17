@@ -26,6 +26,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 include(FetchContent)
 include(ExternalProject)
+include(CMakeDependentOption)
 include(GNUInstallDirs)
 
 set(GIT_TAG "" CACHE STRING "Build for a tag (from git if empty)")
@@ -43,11 +44,34 @@ option(WIVRN_USE_SYSTEM_LIBKTX "Use system KTX-Software library" ON)
 option(WIVRN_COMPRESS_GLB "Compress textures in GLB files with gltf-transform" OFF)
 option(WIVRN_USE_ANDROID_VALIDATION_LAYER "Download the android version of the Vulkan validation layer" OFF)
 option(WIVRN_USE_ANDROID_BIN_LIBKTX "Download the prebuilt libktx for android" OFF)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(WIVRN_LINUX_HOST ON)
+else()
+    set(WIVRN_LINUX_HOST OFF)
+endif()
+
 option(WIVRN_BUILD_CLIENT "Build WiVRn client" OFF)
 option(WIVRN_BUILD_SERVER "Build WiVRn server" ON)
+if(APPLE OR WIN32)
+    set(WIVRN_DEFAULT_HEADLESS ${WIVRN_BUILD_SERVER})
+endif()
+option(WIVRN_BUILD_SERVER_HEADLESS "Build the minimal headless WiVRn server" ${WIVRN_DEFAULT_HEADLESS})
+option(WIVRN_BUILD_SERVER_SHELL "Build the WiVRn desktop server" ${WIVRN_LINUX_HOST})
+if(NOT WIVRN_BUILD_SERVER OR NOT WIVRN_LINUX_HOST)
+    set(WIVRN_BUILD_SERVER_SHELL OFF)
+endif()
+
+set(WIVRN_BUILD_SERVER_HOST_CORE OFF)
+if(WIVRN_BUILD_SERVER_SHELL OR WIVRN_BUILD_SERVER_HEADLESS)
+    set(WIVRN_BUILD_SERVER_HOST_CORE ON)
+endif()
+set(WIVRN_USE_DBUS_CONTROL ${WIVRN_BUILD_SERVER_SHELL})
+option(WIVRN_USE_UINPUT "Enable Linux uinput-based HID forwarding" ${WIVRN_LINUX_HOST})
+option(WIVRN_USE_APPLICATIONS "Enable desktop application listing and icons" ${WIVRN_LINUX_HOST})
+
 option(WIVRN_BUILD_SERVER_LIBRARY "Build OpenXR library for WiVRn server" ${WIVRN_BUILD_SERVER})
 option(WIVRN_BUILD_DASHBOARD "Build WiVRn dashboard" OFF)
-option(WIVRN_BUILD_WIVRNCTL "Build wivrnctl" ON)
+option(WIVRN_BUILD_WIVRNCTL "Build wivrnctl" ${WIVRN_LINUX_HOST})
 option(WIVRN_BUILD_DISSECTOR "Build Wireshark dissector" OFF)
 option(WIVRN_BUILD_TEST "Build test binaries" OFF)
 option(WIVRN_WERROR "Treat warnings as errors" OFF)
@@ -67,10 +91,21 @@ if(WIVRN_OPTIMIZE_SHADERS AND WIVRN_DEBUG_SHADERS)
     message(FATAL_ERROR "WIVRN_OPTIMIZE_SHADERS and WIVRN_DEBUG_SHADERS are incompatible")
 endif()
 
-option(WIVRN_USE_NVENC "Enable nvenc (Nvidia) hardware encoder" ON)
-option(WIVRN_USE_VAAPI "Enable vaapi (AMD/Intel) hardware encoder" ON)
-option(WIVRN_USE_VULKAN_ENCODE "Enable vulkan video encoder" ON)
-option(WIVRN_USE_X264 "Enable x264 software encoder" ON)
+if(APPLE)
+    set(WIVRN_DEFAULT_NATIVE_ENCODERS OFF)
+else()
+    set(WIVRN_DEFAULT_NATIVE_ENCODERS ON)
+endif()
+option(WIVRN_USE_NVENC "Enable nvenc (Nvidia) hardware encoder" ${WIVRN_DEFAULT_NATIVE_ENCODERS})
+option(WIVRN_USE_VAAPI "Enable vaapi (AMD/Intel) hardware encoder" ${WIVRN_LINUX_HOST})
+option(WIVRN_USE_VULKAN_ENCODE "Enable vulkan video encoder" ${WIVRN_DEFAULT_NATIVE_ENCODERS})
+option(WIVRN_USE_X264 "Enable x264 software encoder" ${WIVRN_LINUX_HOST})
+cmake_dependent_option(WIVRN_USE_VIDEOTOOLBOX "Enable Apple VideoToolbox encoder" ON APPLE OFF)
+cmake_dependent_option(WIVRN_USE_COREAUDIO "Enable macOS system audio capture" ON APPLE OFF)
+if(APPLE AND WIVRN_BUILD_SERVER_HOST_CORE AND (WIVRN_USE_VIDEOTOOLBOX OR WIVRN_USE_COREAUDIO))
+    enable_language(OBJCXX)
+    set(CMAKE_OBJCXX_STANDARD 23)
+endif()
 
 option(WIVRN_USE_PERFETTO "Enable Perfetto tracing via the Perfetto SDK (server only)" OFF)
 option(WIVRN_TRACE_MONADO "Also instrument Monado (percetto) under the same WIVRN_TRACING switch; pulls in a second Perfetto runtime, system backend only. Requires WIVRN_USE_PERFETTO" OFF)
@@ -78,15 +113,15 @@ if(WIVRN_TRACE_MONADO AND NOT WIVRN_USE_PERFETTO)
 	message(FATAL_ERROR "WIVRN_TRACE_MONADO=ON requires WIVRN_USE_PERFETTO=ON")
 endif()
 
-option(WIVRN_USE_PIPEWIRE "Enable pipewire backend" ON)
+option(WIVRN_USE_PIPEWIRE "Enable pipewire backend" ${WIVRN_LINUX_HOST})
 
 set(OVR_COMPAT_SEARCH_PATH "/opt/xrizer:/usr/local/lib/OpenComposite:/usr/lib/OpenComposite:/opt/OpenComposite:/opt/opencomposite:/opt/VapoR:/usr/local/lib/VapoR"
     CACHE STRING "List of places to search for the OpenVR compatibility layer, separated by :")
 
 option(WIVRN_FEATURE_DEBUG_GUI "Enable Monado debug GUI" OFF)
 option(WIVRN_FEATURE_RENDERDOC "Support renderdoc" OFF)
-option(WIVRN_FEATURE_SOLARXR "Enable SolarXR driver" ON)
-option(WIVRN_FEATURE_STEAMVR_LIGHTHOUSE "Enable SteamVR Lighthouse driver" ON)
+option(WIVRN_FEATURE_SOLARXR "Enable SolarXR driver" ${WIVRN_LINUX_HOST})
+option(WIVRN_FEATURE_STEAMVR_LIGHTHOUSE "Enable SteamVR Lighthouse driver" ${WIVRN_LINUX_HOST})
 
 set(WIVRN_CSS "${CMAKE_SOURCE_DIR}/images/wivrn-local.css" CACHE STRING "Stylesheet to use to render SVGs" )
 
@@ -104,7 +139,7 @@ option(ENABLE_COLOURED_OUTPUT "Always produce ANSI-coloured output (GNU/Clang on
 
 set(WIVRN_ENVIRONMENTS_URL "https://github.com/WiVRn/WiVRn-environments/releases/latest/download/index.json" CACHE STRING "URL hosting the custom environments json file")
 
-if (WIVRN_BUILD_CLIENT OR WIVRN_BUILD_SERVER OR WIVRN_BUILD_DASHBOARD OR WIVRN_BUILD_DISSECTOR)
+if (WIVRN_BUILD_CLIENT OR WIVRN_BUILD_SERVER_HOST_CORE OR WIVRN_BUILD_DASHBOARD OR WIVRN_BUILD_DISSECTOR)
     set(NEED_COMMON TRUE)
 else()
     set(NEED_COMMON FALSE)
@@ -118,7 +153,11 @@ if(ENABLE_COLOURED_OUTPUT)
 	endif()
 endif()
 
-find_package(PkgConfig REQUIRED)
+if(WIVRN_BUILD_SERVER_SHELL OR WIVRN_BUILD_DASHBOARD OR WIVRN_BUILD_WIVRNCTL
+    OR (WIVRN_BUILD_CLIENT AND NOT ANDROID)
+    OR (WIVRN_BUILD_SERVER_HOST_CORE AND (WIVRN_USE_VAAPI OR WIVRN_USE_X264 OR WIVRN_USE_PIPEWIRE OR WIVRN_USE_APPLICATIONS)))
+    find_package(PkgConfig REQUIRED)
+endif()
 find_package(Vulkan REQUIRED)
 find_package(Git)
 if (NEED_COMMON)
@@ -129,19 +168,20 @@ include(VulkanVersion)
 if (WIVRN_USE_SYSTEM_BOOST AND NEED_COMMON)
     if (WIVRN_BUILD_DISSECTOR OR WIVRN_BUILD_CLIENT)
         find_package(Boost 1.84.0 REQUIRED COMPONENTS locale url iostreams)
-    else()
+    elseif (WIVRN_BUILD_DASHBOARD OR WIVRN_USE_APPLICATIONS)
         find_package(Boost 1.75.0 REQUIRED COMPONENTS locale url iostreams)
+    else()
+        find_package(Boost 1.75.0 REQUIRED)
     endif()
 endif()
 
-if (WIVRN_BUILD_SERVER)
-    find_program(GDBUS_CODEGEN gdbus-codegen REQUIRED)
+if (WIVRN_BUILD_SERVER_HOST_CORE)
     if (Vulkan_VERSION  VERSION_LESS "1.4.304")
         message(FATAL_ERROR "Vulkan version must be at least 1.4.304, found ${Vulkan_VERSION}")
     endif()
 
-    if (NOT WIVRN_USE_NVENC AND NOT WIVRN_USE_VAAPI AND NOT WIVRN_USE_X264 AND NOT WIVRN_USE_VULKAN_ENCODE)
-        message(FATAL_ERROR "No encoder selected, use at least one of WIVRN_USE_NVENC, WIVRN_USE_VAAPI, WIVRN_USE_VULKAN_ENCODE or WIVRN_USE_X264")
+    if (NOT WIVRN_USE_NVENC AND NOT WIVRN_USE_VAAPI AND NOT WIVRN_USE_X264 AND NOT WIVRN_USE_VULKAN_ENCODE AND NOT WIVRN_USE_VIDEOTOOLBOX)
+        message(FATAL_ERROR "Select at least one server encoder")
     endif()
 
     if (WIVRN_USE_VAAPI)
@@ -153,9 +193,13 @@ if (WIVRN_BUILD_SERVER)
         pkg_check_modules(X264 REQUIRED IMPORTED_TARGET x264)
     endif()
 
-    pkg_check_modules(AVAHI REQUIRED IMPORTED_TARGET avahi-client avahi-glib)
     find_package(Eigen3 REQUIRED)
     find_package(nlohmann_json REQUIRED)
+endif()
+
+if (WIVRN_BUILD_SERVER_SHELL)
+    find_program(GDBUS_CODEGEN gdbus-codegen REQUIRED)
+    pkg_check_modules(AVAHI REQUIRED IMPORTED_TARGET avahi-client avahi-glib)
     find_package(CLI11 REQUIRED)
 
     pkg_check_modules(glib2 REQUIRED IMPORTED_TARGET glib-2.0 gio-2.0 gio-unix-2.0)
@@ -163,7 +207,7 @@ if (WIVRN_BUILD_SERVER)
     pkg_check_modules(libnotify REQUIRED IMPORTED_TARGET libnotify)
 endif()
 
-if (WIVRN_BUILD_DASHBOARD OR WIVRN_BUILD_SERVER)
+if (WIVRN_BUILD_DASHBOARD OR (WIVRN_BUILD_SERVER_HOST_CORE AND WIVRN_USE_APPLICATIONS))
     pkg_check_modules(librsvg-2.0 REQUIRED IMPORTED_TARGET librsvg-2.0)
     find_package(LibArchive REQUIRED)
     find_package(PNG REQUIRED)
@@ -193,7 +237,7 @@ if (WIVRN_BUILD_CLIENT OR WIVRN_BUILD_DASHBOARD)
     find_package(Gettext REQUIRED)
 endif()
 
-if (WIVRN_USE_PIPEWIRE AND (WIVRN_BUILD_SERVER OR (WIVRN_BUILD_CLIENT AND NOT ANDROID)))
+if (WIVRN_USE_PIPEWIRE AND (WIVRN_BUILD_SERVER_HOST_CORE OR (WIVRN_BUILD_CLIENT AND NOT ANDROID)))
     pkg_check_modules(libpipewire REQUIRED IMPORTED_TARGET libpipewire-0.3)
 endif()
 
@@ -314,13 +358,14 @@ add_custom_target(wivrn-version ALL
         -D OUTPUT_FILE=${CMAKE_BINARY_DIR}/version.cpp
         -D INPUT_FILE_1=${CMAKE_CURRENT_SOURCE_DIR}/server/u_git_tag.cpp.in
         -D OUTPUT_FILE_1=${CMAKE_BINARY_DIR}/u_git_tag.cpp
-        -D GIT_TAG="${GIT_TAG}"
-        -D GIT_DESC="${GIT_DESC}"
-        -D GIT_COMMIT="${GIT_COMMIT}"
+        "-DGIT_TAG=${GIT_TAG}"
+        "-DGIT_DESC=${GIT_DESC}"
+        "-DGIT_COMMIT=${GIT_COMMIT}"
         -P ${CMAKE_SOURCE_DIR}/cmake/GitVersion.cmake
         BYPRODUCTS ${CMAKE_BINARY_DIR}/version.cpp ${CMAKE_BINARY_DIR}/u_git_tag.cpp
         SOURCES common/version.cpp.in server/u_git_tag.cpp.in
-        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        VERBATIM
     )
 
 add_subdirectory(external)
@@ -332,19 +377,21 @@ if (WIVRN_BUILD_CLIENT)
     add_subdirectory(client)
 endif()
 
-if (WIVRN_BUILD_SERVER OR WIVRN_BUILD_SERVER_LIBRARY)
+if (WIVRN_BUILD_SERVER_HOST_CORE OR WIVRN_BUILD_SERVER_LIBRARY)
     find_package(Python3 REQUIRED Interpreter)
     add_subdirectory(server)
 
-    if (WIVRN_BUILD_SERVER)
+    if (WIVRN_BUILD_SERVER_HOST_CORE)
         message(STATUS "Selected encoders:")
         message(STATUS "\tNVENC : ${WIVRN_USE_NVENC}")
         message(STATUS "\tVAAPI : ${WIVRN_USE_VAAPI}")
         message(STATUS "\tVulkan: ${WIVRN_USE_VULKAN_ENCODE}")
         message(STATUS "\tx264  : ${WIVRN_USE_X264}")
+        message(STATUS "\tVideoToolbox: ${WIVRN_USE_VIDEOTOOLBOX}")
         message(STATUS "")
         message(STATUS "Audio backends:")
         message(STATUS "\tPipewire  : ${WIVRN_USE_PIPEWIRE}")
+        message(STATUS "\tCoreAudio : ${WIVRN_USE_COREAUDIO}")
     endif()
 endif()
 
@@ -355,28 +402,40 @@ endif()
 
 add_subdirectory(tools)
 
-foreach(TARGET_NAME wivrn wivrn-server wivrn-dashboard wivrn-common wivrn-dissector wivrnctl)
+foreach(TARGET_NAME wivrn wivrn-server wivrn-server-headless wivrn-dashboard wivrn-common wivrn-dissector wivrnctl)
     if(TARGET ${TARGET_NAME})
-        target_compile_options(${TARGET_NAME} PRIVATE
-            -fdiagnostics-color -Wall -Wextra -pedantic
-            -ffast-math
-            -fno-finite-math-only
-            -Wundef
-            -Wno-missing-field-initializers
-            -Wno-unused-parameter
-            -Wno-comment
-            -Wno-sign-compare
-            $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-Wno-volatile -Wno-array-bounds>
-            $<$<COMPILE_LANG_AND_ID:CXX,Clang>:-Wno-deprecated-volatile -Wno-unneeded-internal-declaration -Wno-c99-extensions -Wno-unused-private-field>
-        )
+        if(MSVC)
+            target_compile_options(${TARGET_NAME} PRIVATE /W4 /fp:fast /Zc:preprocessor /Zc:__cplusplus /utf-8 /bigobj)
+            if(WIVRN_WERROR)
+                target_compile_options(${TARGET_NAME} PRIVATE /WX)
+            endif()
+        else()
+            target_compile_options(${TARGET_NAME} PRIVATE
+                -fdiagnostics-color -Wall -Wextra -pedantic
+                -ffast-math
+                -fno-finite-math-only
+                -Wundef
+                -Wno-missing-field-initializers
+                -Wno-unused-parameter
+                -Wno-comment
+                -Wno-sign-compare
+                $<$<COMPILE_LANG_AND_ID:CXX,GNU>:-Wno-volatile -Wno-array-bounds>
+                $<$<COMPILE_LANG_AND_ID:CXX,Clang>:-Wno-deprecated-volatile -Wno-unneeded-internal-declaration -Wno-c99-extensions -Wno-unused-private-field>
+            )
 
-        if (WIVRN_WERROR)
-            target_compile_options(${TARGET_NAME} PRIVATE -Werror)
+            if (WIVRN_WERROR)
+                target_compile_options(${TARGET_NAME} PRIVATE -Werror)
+            endif()
+
         endif()
 
         if (WIVRN_ADDRESS_SANITIZER AND NOT ${TARGET_NAME} STREQUAL wivrn-dissector)
-            target_compile_options(${TARGET_NAME} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
-            target_link_options(${TARGET_NAME} PRIVATE -fsanitize=address)
+            if(MSVC)
+                target_compile_options(${TARGET_NAME} PRIVATE /fsanitize=address)
+            else()
+                target_compile_options(${TARGET_NAME} PRIVATE -fsanitize=address -fno-omit-frame-pointer)
+                target_link_options(${TARGET_NAME} PRIVATE -fsanitize=address)
+            endif()
         endif()
 
     endif()
