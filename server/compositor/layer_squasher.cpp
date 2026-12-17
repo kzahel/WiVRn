@@ -98,8 +98,9 @@ struct pose_data
 		if (use_proj_view)
 		{
 			// depth has the same first member as proj
-			for (auto [i, data]: std::ranges::enumerate_view(proj->data.proj.v))
+			for (size_t i = 0; i < std::size(proj->data.proj.v); ++i)
 			{
+				auto & data = proj->data.proj.v[i];
 				fovs[i] = data.fov;
 				world_poses[i] = data.pose;
 				eye_poses[i] = data.pose;

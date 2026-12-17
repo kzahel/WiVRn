@@ -652,8 +652,9 @@ xrt_result_t compositor::get_view_config(
 
 int compositor::acquire_image()
 {
-	for (auto [i, image]: std::ranges::enumerate_view(images))
+	for (size_t i = 0; i < std::size(images); ++i)
 	{
+		auto & image = images[i];
 		if (not image.busy.exchange(true))
 			return i;
 	}
@@ -841,8 +842,8 @@ compositor::compositor(wivrn_session & session) :
 		throw std::runtime_error("comp_swapchain_shared_init failed");
 
 	print_encoders(settings);
-	for (auto [i, settings]: std::ranges::enumerate_view(settings))
-		encoders[i] = video_encoder::create(vk, settings, i);
+	for (size_t i = 0; i < settings.size(); ++i)
+		encoders[i] = video_encoder::create(vk, settings[i], i);
 	send_video_stream_description();
 
 	u_var_add_root(this, "Compositor", false);

@@ -48,8 +48,9 @@ static void split_bitrate(std::array<wivrn::encoder_settings, 3> & encoders, uin
 {
 	assert(bitrate > 0);
 	double total_weight = 0;
-	for (auto [i, encoder]: std::ranges::enumerate_view(encoders))
+	for (size_t i = 0; i < std::size(encoders); ++i)
 	{
+		auto & encoder = encoders[i];
 		double w = encoder.width * encoder.height;
 		if (i == 2)
 			w *= passthrough_bitrate_factor;
@@ -322,8 +323,9 @@ std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle & bundle, 
 	for (size_t i = 0; i < 2; ++i)
 		check_video_size(res[i].encoder_name, res[i].codec, width, height);
 
-	for (auto [i, dst]: std::ranges::enumerate_view(res))
+	for (size_t i = 0; i < std::size(res); ++i)
 	{
+		auto & dst = res[i];
 		dst.width = width;
 		dst.height = height;
 		if (i == 2) // alpha channel

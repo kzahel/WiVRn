@@ -94,8 +94,9 @@ uint32_t select_queue(const std::vector<vk::QueueFamilyProperties> & queues, vk:
 		// number of bits set
 		return std::popcount(VkQueueFlags(flags));
 	};
-	for (auto [i, prop]: std::ranges::enumerate_view(queues))
+	for (size_t i = 0; i < std::size(queues); ++i)
 	{
+		auto & prop = queues[i];
 		if ((prop.queueFlags & flags) == flags)
 		{
 			if (res == vk::QueueFamilyIgnored or
@@ -213,8 +214,9 @@ wivrn::vk_bundle::vk_bundle() :
 				types.push_back(dev.getProperties().deviceType);
 			index = 0;
 			// Select the first device of the highest priority
-			for (auto [i, t]: std::ranges::enumerate_view(types))
+			for (size_t i = 0; i < std::size(types); ++i)
 			{
+				auto & t = types[i];
 				if (device_type_priority(t) > device_type_priority(types[index]))
 					index = i;
 			}
@@ -226,7 +228,7 @@ wivrn::vk_bundle::vk_bundle() :
 
 	// Select queue families
 	auto queues = physical_device.getQueueFamilyProperties();
-	uint32_t encode_queue_family_index;
+	uint32_t encode_queue_family_index = vk::QueueFamilyIgnored;
 	{
 		queue.family_index = select_queue(queues, vk::QueueFlagBits::eCompute);
 		transfer_queue.family_index = select_queue(queues, vk::QueueFlagBits::eTransfer);
