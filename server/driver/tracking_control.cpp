@@ -68,7 +68,7 @@ void wivrn::tracking_control::resolve(XrDuration frame_time, XrDuration latency)
 	for (size_t device_index = 0; device_index < std::size(reqs); ++device_index)
 	{
 		const auto device = magic_enum::enum_value<device_id>(device_index);
-	auto & req = reqs[device];
+		auto & req = reqs[device];
 		// Skip unset data
 		if (req.min_prediction > req.max_prediction)
 			continue;

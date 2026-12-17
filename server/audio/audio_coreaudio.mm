@@ -44,6 +44,8 @@ class device;
                   channelCount:(NSInteger)channelCount;
 - (BOOL)startWithError:(NSError **)error;
 - (void)stop;
+- (BOOL)clearStream:(SCStream *)stream;
+- (void)detach;
 @end
 
 namespace
@@ -82,6 +84,7 @@ public:
 	~device() override
 	{
 		pause();
+		[capture detach];
 	}
 
 	void process_mic_data(wivrn::audio_data &&) override
@@ -226,10 +229,13 @@ public:
 		        converted.size() * sizeof(int16_t)));
 	}
 
-	void handle_capture_error(NSError * error)
+	void handle_capture_error(SCStream * stream, NSError * error)
 	{
-		U_LOG_W("CoreAudio capture stopped: %s", ns_error_string(error).c_str());
 		std::lock_guard lock(state_mutex);
+		if (![capture clearStream:stream])
+			return;
+
+		U_LOG_W("CoreAudio capture stopped: %s", ns_error_string(error).c_str());
 		running = false;
 		speaker_sender.pause();
 	}
@@ -249,6 +255,7 @@ private:
 	NSInteger _sampleRate;
 	NSInteger _channelCount;
 	SCStream * _stream;
+	std::mutex _streamMutex;
 	dispatch_queue_t _queue;
 }
 
@@ -270,8 +277,11 @@ private:
 
 - (BOOL)startWithError:(NSError **)error
 {
-	if (_stream)
-		return YES;
+	{
+		std::lock_guard lock(_streamMutex);
+		if (_stream)
+			return YES;
+	}
 
 	if (@available(macOS 13.0, *))
 	{
@@ -327,8 +337,8 @@ private:
 		config.channelCount = _channelCount;
 		config.showsCursor = NO;
 
-		_stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:self];
-		if (!_stream)
+		SCStream * stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:self];
+		if (!stream)
 		{
 			if (error)
 			{
@@ -340,17 +350,20 @@ private:
 		}
 
 		NSError * output_error = nil;
-		if (![_stream addStreamOutput:self type:SCStreamOutputTypeAudio sampleHandlerQueue:_queue error:&output_error])
+		if (![stream addStreamOutput:self type:SCStreamOutputTypeAudio sampleHandlerQueue:_queue error:&output_error])
 		{
 			if (error)
 				*error = output_error;
-			_stream = nil;
 			return NO;
 		}
 
+		{
+			std::lock_guard lock(_streamMutex);
+			_stream = stream;
+		}
 		__block NSError * start_error = nil;
 		dispatch_semaphore_t start_semaphore = dispatch_semaphore_create(0);
-		[_stream startCaptureWithCompletionHandler:^(NSError * _Nullable capture_error) {
+		[stream startCaptureWithCompletionHandler:^(NSError * _Nullable capture_error) {
 			start_error = capture_error;
 			dispatch_semaphore_signal(start_semaphore);
 		}];
@@ -360,6 +373,7 @@ private:
 		{
 			if (error)
 				*error = start_error;
+			std::lock_guard lock(_streamMutex);
 			_stream = nil;
 			return NO;
 		}
@@ -378,11 +392,14 @@ private:
 
 - (void)stop
 {
-	if (!_stream)
+	SCStream * stream;
+	{
+		std::lock_guard lock(_streamMutex);
+		stream = _stream;
+		_stream = nil;
+	}
+	if (!stream)
 		return;
-
-	SCStream * stream = _stream;
-	_stream = nil;
 
 	dispatch_semaphore_t stop_semaphore = dispatch_semaphore_create(0);
 	[stream stopCaptureWithCompletionHandler:^(__unused NSError * _Nullable error) {
@@ -391,19 +408,42 @@ private:
 	dispatch_semaphore_wait(stop_semaphore, DISPATCH_TIME_FOREVER);
 }
 
+- (BOOL)clearStream:(SCStream *)stream
+{
+	std::lock_guard lock(_streamMutex);
+	if (stream != _stream)
+		return NO;
+	_stream = nil;
+	return YES;
+}
+
+- (void)detach
+{
+	// Both callbacks use this queue. Wait for any callback that already
+	// entered the device before clearing its pointer.
+	dispatch_sync(_queue, ^{
+		_device = nullptr;
+	});
+}
+
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type
 {
-	if (!_device || stream != _stream || type != SCStreamOutputTypeAudio)
+	if (!_device || type != SCStreamOutputTypeAudio)
 		return;
+	{
+		std::lock_guard lock(_streamMutex);
+		if (stream != _stream)
+			return;
+	}
 	_device->handle_audio_sample(sampleBuffer);
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error
 {
-	if (stream == _stream)
-		_stream = nil;
-	if (_device)
-		_device->handle_capture_error(error);
+	dispatch_async(_queue, ^{
+		if (_device)
+			_device->handle_capture_error(stream, error);
+	});
 }
 @end
 
