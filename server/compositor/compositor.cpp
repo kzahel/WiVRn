@@ -114,21 +114,17 @@ std::array<wivrn::compositor::image, 2> make_images(wivrn::vk_bundle & vk, std::
 	if (encoders[0].encoder_name == wivrn::encoder_videotoolbox)
 	{
 		auto make_rgba_image = [&] {
-			const VkExportMetalObjectCreateInfoEXT export_texture{
-			        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
-			        .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT,
-			};
 			image_allocation image{
 			        vk.device,
 			        {
-			                .pNext = &export_texture,
 			                .imageType = vk::ImageType::e2D,
 			                .format = vk::Format::eR8G8B8A8Unorm,
 			                .extent = {encoders[0].width, encoders[0].height, 1},
 			                .mipLevels = 1,
 			                .arrayLayers = 3, // left, right, packed alpha
 			                .samples = vk::SampleCountFlagBits::e1,
-			                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc,
+			                .usage = vk::ImageUsageFlagBits::eStorage | vk::ImageUsageFlagBits::eTransferSrc |
+			                         vk::ImageUsageFlagBits::eSampled,
 			        },
 			        VmaAllocationCreateInfo{.usage = VMA_MEMORY_USAGE_AUTO},
 			        "VideoToolbox compositor RGBA image",

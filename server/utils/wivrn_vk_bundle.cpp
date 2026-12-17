@@ -168,9 +168,18 @@ wivrn::vk_bundle::vk_bundle() :
 				instance_extensions.push_back(*it);
 		}
 
+#ifdef __APPLE__
+		const VkExportMetalObjectCreateInfoEXT export_device{
+		        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+		        .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_DEVICE_BIT_EXT,
+		};
+#endif
 		instance = vk::raii::Instance(
 		        vk_ctx,
 		        vk::InstanceCreateInfo{
+#ifdef __APPLE__
+		                .pNext = &export_device,
+#endif
 		                #ifdef __APPLE__
 		                .flags = has_instance_ext(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)
 		                                 ? vk::InstanceCreateFlagBits::eEnumeratePortabilityKHR : vk::InstanceCreateFlags{},

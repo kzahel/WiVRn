@@ -205,6 +205,9 @@ struct apple_vulkan_metal_bridge::impl
 				throw std::runtime_error("Failed to create CVMetalTextureCache for Apple VT GPU bridge: " +
 				                         std::to_string(int(cache_status)));
 
+			NSDictionary *texture_attributes = @{
+				(__bridge NSString *)kCVMetalTextureUsage: @(MTLTextureUsageShaderWrite)
+			};
 			for (size_t slot = 0; slot < slot_textures.size(); ++slot)
 			{
 				CVMetalTextureRef cv_texture = nullptr;
@@ -212,7 +215,7 @@ struct apple_vulkan_metal_bridge::impl
 				        kCFAllocatorDefault,
 				        texture_cache,
 				        pixel_buffers[slot],
-				        nullptr,
+				        (__bridge CFDictionaryRef)texture_attributes,
 				        MTLPixelFormatBGRA8Unorm,
 				        extent.width,
 				        extent.height,
@@ -263,10 +266,15 @@ struct apple_vulkan_metal_bridge::impl
 		if (auto it = source_textures.find(key); it != source_textures.end())
 			return it->second;
 
+		const VkExportMetalObjectCreateInfoEXT export_texture{
+		        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT,
+		        .exportObjectType = VK_EXPORT_METAL_OBJECT_TYPE_METAL_TEXTURE_BIT_EXT,
+		};
 		source_texture entry;
 		entry.image_view = vk::raii::ImageView(
 		        vk.device,
 		        vk::ImageViewCreateInfo{
+		                .pNext = &export_texture,
 		                .image = image,
 		                .viewType = vk::ImageViewType::e2D,
 		                .format = vk::Format::eR8G8B8A8Unorm,
@@ -282,7 +290,7 @@ struct apple_vulkan_metal_bridge::impl
 		VkExportMetalTextureInfoEXT texture_info = {
 		        .sType = VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT,
 		        .imageView = *entry.image_view,
-		        .plane = VK_IMAGE_ASPECT_COLOR_BIT,
+		        .plane = VK_IMAGE_ASPECT_PLANE_0_BIT,
 		        .mtlTexture = nil,
 		};
 		VkExportMetalObjectsInfoEXT export_info = {
