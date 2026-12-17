@@ -39,6 +39,9 @@
 #include "utils/wivrn_trace.h"
 
 #include "xrt/xrt_config_build.h" // IWYU pragma: keep
+
+#include <chrono>
+
 #ifdef XRT_FEATURE_RENDERDOC
 #include "renderdoc_app.h"
 
@@ -318,7 +321,10 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 
 	U_LOG_IFL_D(log_level, "frame %ld commit %d layers", frame.rendering.id, layer_accum.layer_count);
 
-	if (std::ranges::any_of(encode_requests, [](const auto & request) { return request.load() >= 0; })
+	// Held until the frame is handed to the encoder threads: pause() and
+	// stop() wait for a frame being dispatched, never observe it half-done.
+	std::unique_lock submit_lock(submit_mutex);
+	if (paused or std::ranges::any_of(encode_requests, [](const auto & request) { return request.load() >= 0; })
 	    or not session.connected() or not session.get_offset())
 	{
 		comp_frame_clear_locked(&frame.rendering);
@@ -536,6 +542,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		assert(previous == -1);
 		encode_requests[worker].notify_one();
 	}
+	submit_lock.unlock();
 
 #ifdef XRT_FEATURE_RENDERDOC
 	if (auto r = renderdoc())
@@ -847,9 +854,49 @@ compositor::compositor(wivrn_session & session) :
 		encoder_threads[i] = std::jthread{[this, i](std::stop_token t) { encoder_work(t, i); }};
 }
 
-compositor::~compositor()
+void compositor::wait_encoders_idle()
 {
-	u_var_remove_root(this);
+	// A dispatched frame keeps its image busy until every encoder thread is
+	// done with it, including handing the bitstream to the sender.
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+	for (auto & image: images)
+	{
+		while (image.busy)
+		{
+			if (std::chrono::steady_clock::now() > deadline)
+			{
+				U_LOG_W("Timeout waiting for the encoders to finish the current frame");
+				break;
+			}
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+	}
+	for (auto & encoder: encoders)
+	{
+		if (encoder)
+			encoder->wait_idle();
+	}
+}
+
+void compositor::pause()
+{
+	{
+		std::lock_guard lock(submit_mutex);
+		paused = true;
+	}
+	wait_encoders_idle();
+}
+
+void compositor::stop()
+{
+	{
+		std::lock_guard lock(submit_mutex);
+		paused = true;
+		if (stopped)
+			return;
+		stopped = true;
+	}
+	wait_encoders_idle();
 	for (unsigned i = 0; i < encoder_thread_count(); ++i)
 	{
 		encoder_threads[i].request_stop();
@@ -857,7 +904,22 @@ compositor::~compositor()
 		encode_requests[i].notify_one();
 	}
 	for (unsigned i = 0; i < encoder_thread_count(); ++i)
-		encoder_threads[i].join();
+	{
+		if (encoder_threads[i].joinable())
+			encoder_threads[i].join();
+	}
+	// Anything queued by the last encode is drained too.
+	for (auto & encoder: encoders)
+	{
+		if (encoder)
+			encoder->wait_idle();
+	}
+}
+
+compositor::~compositor()
+{
+	u_var_remove_root(this);
+	stop();
 	vk.device.waitIdle();
 	struct comp_base * c_base = this;
 	comp_swapchain_shared_garbage_collect(&cscs);
@@ -916,6 +978,9 @@ void compositor::resume()
 	for (auto & encoder: encoders)
 		encoder->reset();
 	send_video_stream_description();
+	std::lock_guard lock(submit_mutex);
+	// A stopped compositor has no encoder threads left.
+	paused = stopped;
 }
 
 void compositor::on_feedback(const from_headset::feedback & feedback, const clock_offset & o)

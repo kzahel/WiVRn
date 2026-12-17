@@ -91,7 +91,9 @@ wivrn::wivrn_connection::wivrn_connection(std::stop_token stop_token, encryption
 
 void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<void()> tick)
 {
+	// Other threads drop their packets until the handshake completes.
 	active = false;
+	stream_available = false;
 
 	sockaddr_in6 server_address;
 	socklen_t len = sizeof(server_address);
@@ -114,8 +116,10 @@ void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<voi
 	}
 	else
 	{
-		stream = decltype(stream)();
-		stream.bind(server_address);
+		decltype(stream) new_stream;
+		new_stream.bind(server_address);
+		std::unique_lock lock(sockets_mutex);
+		stream = std::move(new_stream);
 	}
 
 	auto receive = [&](std::optional<std::chrono::seconds> timeout = std::nullopt, bool allow_stream_socket = false) {
@@ -292,13 +296,16 @@ void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<voi
 	else
 	{
 		// No stream socket
-		stream = decltype(stream)(-1);
+		decltype(stream) no_stream(-1);
+		std::unique_lock lock(sockets_mutex);
+		std::swap(stream, no_stream);
 	}
 
 	control.send(to_headset::handshake{.stream_port = port});
 
 	info_packet = std::get<from_headset::headset_info_packet>(receive(10s).first);
 
+	stream_available = bool(stream);
 	active = true;
 
 	if (state == encryption_state::pairing and not is_public_key_known)
@@ -312,10 +319,19 @@ void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<voi
 
 void wivrn::wivrn_connection::reset(std::stop_token stop, TCP && tcp, std::function<void()> tick)
 {
-	if (stream)
-		stream = decltype(stream)();
-
-	control = std::move(tcp);
+	// Quiesce the old connection before replacing its sockets: stop new
+	// sends, unblock any send stuck on the dead peer, then wait for in-flight
+	// senders to leave (they hold sockets_mutex shared).
+	shutdown();
+	{
+		decltype(stream) no_stream(-1);
+		decltype(control) new_control(std::move(tcp));
+		std::unique_lock lock(sockets_mutex);
+		std::swap(stream, no_stream);
+		std::swap(control, new_control);
+		// The old sockets are closed when no_stream and new_control go out
+		// of scope, after the lock is released.
+	}
 	init(stop, tick);
 }
 
@@ -326,6 +342,9 @@ void wivrn::wivrn_connection::shutdown()
 #else
 	constexpr int shutdown_both = SHUT_RDWR;
 #endif
+	active = false;
+	stream_available = false;
+	std::shared_lock lock(sockets_mutex);
 	if (stream)
 		::shutdown(stream.get_fd(), shutdown_both);
 	if (control)

@@ -132,6 +132,8 @@ public:
 	                                   xrt_system_compositor ** out_xsysc);
 
 	void start(ipc_server *);
+	// Joins the network and worker threads, stops frame production and drains
+	// the encoders. Idempotent; must run before the session is destroyed.
 	void stop();
 
 	void request_stop();
@@ -235,6 +237,9 @@ private:
 	void run_net(std::stop_token stop);
 	void run_worker(std::stop_token stop);
 	void reconnect(std::stop_token stop);
+	// Pauses the session and waits for a new connection; false when the
+	// network thread must exit.
+	bool recover_connection(std::stop_token stop);
 
 	void pause_session();
 	void resume_session();

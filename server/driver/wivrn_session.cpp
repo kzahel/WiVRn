@@ -414,8 +414,18 @@ void wivrn_session::start(ipc_server * server)
 
 void wivrn_session::stop()
 {
+	// Ordered teardown, run while every member the threads use (connection,
+	// clock offset, net_exception, devices) is still alive:
+	// 1. cancel the sockets so that no thread stays blocked in a TCP send or
+	//    a handshake, then join the network thread (sole writer of
+	//    worker_thread) and the worker thread;
+	net_thread.request_stop();
+	connection->shutdown();
 	net_thread = std::jthread();
 	worker_thread = std::jthread();
+	// 2. stop frame production, then drain the encoder threads and the
+	//    asynchronous sender.
+	compositor.stop();
 }
 
 void wivrn_session::request_stop()
@@ -457,13 +467,18 @@ void wivrn_session::pause_session()
 
 	// pause session components
 
+	// Stop every sender on the old connection before its sockets are
+	// replaced by reconnect(): unblock sends to the dead peer, join the
+	// worker thread, then let the compositor finish and drain in-flight
+	// frames so that none reaches the next connection.
+	connection->shutdown();
 	worker_thread = std::jthread();
 	offset_est.reset();
 
 	if (audio_handle)
 		audio_handle->pause();
 
-	// FIXME: pause compositor
+	compositor.pause();
 
 	// Rotate this connection's trace before it pauses for reconnect.
 	wivrn::trace::flush_session();
@@ -1135,11 +1150,23 @@ struct refresh_rate_adjuster
 
 void wivrn_session::run_net(std::stop_token stop)
 {
-	resume_session();
+	// Runs on a std::jthread: an exception escaping it would call
+	// std::terminate and take the application down. The initial resume is
+	// therefore handled like any later one, inside the recovery handler: a
+	// headset that drops right after the handshake pauses the session and
+	// waits for a reconnection.
+	bool need_resume = true;
 	while (not stop.stop_requested())
 	{
 		try
 		{
+			if (need_resume)
+			{
+				need_resume = false;
+				resume_session();
+				U_LOG_I("Headset connected, Session resumed.");
+			}
+
 			connection->poll(*this, 20);
 
 			if (uinput_handler)
@@ -1158,23 +1185,39 @@ void wivrn_session::run_net(std::stop_token stop)
 		catch (const std::exception & e)
 		{
 			U_LOG_W("Network exception: %s, Session paused.", e.what());
-			pause_session();
-
-			reconnect(stop);
-			if (stop.stop_requested())
+			if (not recover_connection(stop))
 				break;
-
-			try
-			{
-				resume_session();
-				U_LOG_I("Headset connected, Session resumed.");
-			}
-			catch (const std::exception & e)
-			{
-				U_LOG_E("Exception on session resume: %s", e.what());
-			}
+			need_resume = true;
+		}
+		catch (...)
+		{
+			U_LOG_W("Unknown network exception, Session paused.");
+			if (not recover_connection(stop))
+				break;
+			need_resume = true;
 		}
 	}
+}
+
+bool wivrn_session::recover_connection(std::stop_token stop)
+{
+	try
+	{
+		pause_session();
+		reconnect(stop);
+		return not stop.stop_requested();
+	}
+	catch (const std::exception & e)
+	{
+		U_LOG_E("Cannot recover the headset connection: %s", e.what());
+	}
+	catch (...)
+	{
+		U_LOG_E("Cannot recover the headset connection");
+	}
+	// Retry: resuming on the dead connection fails again and lands back here.
+	std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	return not stop.stop_requested();
 }
 
 void wivrn_session::run_worker(std::stop_token stop)

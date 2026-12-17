@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <optional>
+#include <shared_mutex>
 #if defined(_WIN32)
 using wivrn_pollfd = WSAPOLLFD;
 
@@ -68,7 +69,14 @@ public:
 private:
 	typed_socket<TCP, from_headset::packets, to_headset::packets> control;
 	typed_socket<UDP, from_headset::packets, to_headset::packets> stream;
+	// Senders run on the compositor, encoder, sender, worker and application
+	// threads; sockets are only replaced by the network thread (reset/init).
+	// Senders hold sockets_mutex shared and only touch the sockets while
+	// active; the network thread clears active, then takes the mutex
+	// exclusively to wait for in-flight sends before replacing a socket.
+	std::shared_mutex sockets_mutex;
 	std::atomic<bool> active = false;
+	std::atomic<bool> stream_available = false;
 	std::string pin;
 	encryption_state state;
 
@@ -83,19 +91,27 @@ public:
 
 	bool has_stream() const
 	{
-		return stream;
+		return stream_available;
 	}
 
 	bool is_active()
 	{
 		return active;
 	}
+	// Replaces the sockets with a new headset connection. Packets sent by
+	// other threads while it runs are dropped.
 	void reset(std::stop_token stop, TCP && tcp, std::function<void()> tick = {});
+	// Stops sending (packets are dropped until the next reset) and shuts the
+	// sockets down so that blocked sends and receives return immediately.
+	// Safe to call from any thread.
 	void shutdown();
 
 	template <typename T>
 	void send_control(T && packet)
 	{
+		if (not active)
+			return;
+		std::shared_lock lock(sockets_mutex);
 		try
 		{
 			if (active)
@@ -111,6 +127,9 @@ public:
 	template <typename T>
 	void send_stream(T && packet)
 	{
+		if (not active)
+			return;
+		std::shared_lock lock(sockets_mutex);
 		try
 		{
 			if (active)

@@ -35,6 +35,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 namespace wivrn
@@ -108,6 +109,12 @@ private:
 	std::array<status_type, 3> encode_requests{-1, -1, -1};
 	std::array<std::jthread, 3> encoder_threads;
 	unsigned encoder_thread_count() const;
+
+	// Serialises layer_commit's frame dispatch against pause() and stop().
+	std::mutex submit_mutex;
+	bool paused = false;  // protected by submit_mutex
+	bool stopped = false; // protected by submit_mutex
+	void wait_encoders_idle();
 
 	struct
 	{
@@ -192,7 +199,16 @@ public:
 	void set_bitrate(uint32_t);
 	void update_foveation(const from_headset::foveation &);
 
+	// Stops submitting frames to the encoders and waits until every frame
+	// already submitted is encoded and handed to the network. Used before the
+	// connection sockets are replaced, so no stale frame reaches a new
+	// headset connection. Frames committed while paused are dropped.
+	void pause();
+	// Resets the encoders for a new connection and resumes frame submission.
 	void resume();
+	// Pauses, then joins the encoder threads. Must run while the session
+	// (clock offset, connection) is still alive; idempotent.
+	void stop();
 
 	void on_feedback(const from_headset::feedback &, const clock_offset &);
 };
