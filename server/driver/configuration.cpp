@@ -394,11 +394,17 @@ static void save_keys(const std::vector<headset_key> & keys)
 
 	std::string json_str = json.dump();
 
+	std::error_code dir_ec;
+	if (known_keys_file.has_parent_path())
+		std::filesystem::create_directories(known_keys_file.parent_path(), dir_ec);
+
 	std::filesystem::path known_keys_file_new = known_keys_file;
 	known_keys_file_new += ".new";
 
-	std::ofstream file(known_keys_file_new);
-	file.write(json_str.data(), json_str.size());
+	{
+		std::ofstream file(known_keys_file_new);
+		file.write(json_str.data(), json_str.size());
+	}
 
 	std::error_code ec;
 	std::filesystem::rename(known_keys_file_new, known_keys_file, ec);
