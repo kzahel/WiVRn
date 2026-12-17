@@ -30,7 +30,6 @@ add_library(wivrn-common STATIC EXCLUDE_FROM_ALL
 if (WIVRN_BUILD_DASHBOARD OR (WIVRN_BUILD_SERVER_HOST_CORE AND WIVRN_USE_APPLICATIONS))
     add_library(wivrn-common-server STATIC EXCLUDE_FROM_ALL
         application.cpp
-        utils/flatpak.cpp
         utils/load_icon.cpp
         utils/ini.cpp
         utils/steam_info.cpp
@@ -52,6 +51,10 @@ if (WIVRN_BUILD_DASHBOARD OR (WIVRN_BUILD_SERVER_HOST_CORE AND WIVRN_USE_APPLICA
         target_compile_definitions(vdf PRIVATE WIVRN_BUILD_TEST)
         target_link_libraries(vdf Boost::iostreams)
     endif()
+endif()
+
+if (WIVRN_BUILD_SERVER_SHELL OR TARGET wivrn-common-server)
+    target_sources(wivrn-common-base PRIVATE utils/flatpak.cpp)
 endif()
 
 if(ANDROID)

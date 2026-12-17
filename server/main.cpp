@@ -25,7 +25,6 @@
  * @brief  Main file for WiVRn Monado service.
  */
 
-#include "application.h"
 #include "sleep_inhibitor.h"
 #include "util/u_trace_marker.h"
 
@@ -41,6 +40,9 @@
 #include "utils/overloaded.h"
 #include "version.h"
 #include "wivrn_config.h"
+#if WIVRN_USE_APPLICATIONS
+#include "application.h"
+#endif
 #include "wivrn_ipc.h"
 #include "wivrn_packets.h"
 #include "wivrn_sockets.h"
@@ -531,7 +533,8 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 			                   wivrn_server_set_preferred_refresh_rate(dbus_server, settings.preferred_refresh_rate);
 			                   wivrn_server_set_bitrate(dbus_server, settings.bitrate_bps);
 		                   },
-		                   [&](const wivrn::from_headset::start_app & request) {
+		                   [&]([[maybe_unused]] const wivrn::from_headset::start_app & request) {
+#if WIVRN_USE_APPLICATIONS
 			                   const auto & apps = list_applications();
 			                   if (auto it = apps.find(request.app_id); it != apps.end())
 			                   {
@@ -544,6 +547,7 @@ gboolean control_received(gint fd, GIOCondition condition, gpointer user_data)
 					                   std::cerr << "Failed to launch application " << it->second.name.at("") << ": " << e.what() << std::endl;
 				                   }
 			                   }
+#endif
 		                   },
 		                   [&](const from_monado::headset_connected &) {
 			                   stop_publishing();
