@@ -134,6 +134,11 @@ public:
 	                   vk::SemaphoreSubmitInfo sem_info,
 	                   uint64_t frame_index);
 
+	// Rolls back the most recent present_image() slot when compositor dispatch
+	// fails before waking the encoder worker for that slot. Must only be called
+	// from the compositor thread before dispatching encode_requests.
+	void cancel_present() noexcept;
+
 	void on_feedback(const from_headset::feedback &);
 	void mark_dropped(uint64_t frame_index) { idr->set_non_ref(frame_index); }
 	void reset();

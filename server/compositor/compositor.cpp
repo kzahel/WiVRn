@@ -497,15 +497,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 			if (owns_new_pins)
 				slot.pinned_images.unpin();
 			for (auto * enc: presented)
-			{
-				try
-				{
-					enc->encode(self->session, slot.view_info, slot.frame_index);
-				}
-				catch (...)
-				{
-				}
-			}
+				enc->cancel_present();
 			slot.busy = false;
 		}
 	} unwind{this, slot, owns_new_pins, submitted, dispatched, presented_encoders};

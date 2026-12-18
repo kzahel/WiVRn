@@ -9,6 +9,7 @@
 #include "util/u_pacing.h"
 #include "util/u_time.h"
 #include "xrt/xrt_defines.h"
+#include "xrt/xrt_device.h"
 
 #include <atomic>
 #include <cassert>
@@ -80,12 +81,16 @@ struct test_comp_swapchain
 		sc.base.base.reference.count = 1;
 		sc.base.base.image_count = image_count;
 		sc.base.base.destroy = [](xrt_swapchain *) {};
+		assert(sc.base.base.acquire_image != nullptr);
+		assert(sc.base.base.release_image != nullptr);
 		assert(sc.base.base.inc_image_use != nullptr);
 		assert(sc.base.base.dec_image_use != nullptr);
 		assert(sc.base.base.wait_image != nullptr);
 
 		for (uint32_t i = 0; i < image_count; ++i)
 		{
+			int push_ret = u_index_fifo_push(&sc.fifo, i);
+			assert(push_ret == 0);
 			int ret = pthread_cond_init(&sc.images[i].use_cond, nullptr);
 			assert(ret == 0);
 			if (use_errorcheck_mutex)
@@ -462,10 +467,65 @@ bool test_pin_set_normal_and_dedup_layers()
 	return true;
 }
 
-// Regression test for P1.1: verifies that an image in mc->delivered remains
-// protected across the gap AFTER WiVRn's Frame A GPU read finishes and BEFORE
-// a repeated presentation of Frame A is submitted, and unblocks only once BOTH
-// mc->delivered has moved to Frame B AND WiVRn's GPU read finishes.
+// Verifies swapchain_acquire_image skips pinned images at the FIFO head while
+// preserving FIFO order among free images, and falls back to the original head
+// when every queued image is currently pinned.
+bool test_fifo_acquire_skips_pinned_and_preserves_order()
+{
+	test_comp_swapchain tsc(3, true);
+	xrt_swapchain * xsc = tsc.base();
+
+	uint32_t idx = UINT32_MAX;
+	// Cycle 0 -> FIFO [1, 2, 0], pin 0.
+	CHECK(xrt_swapchain_acquire_image(xsc, &idx) == XRT_SUCCESS && idx == 0);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, idx) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_release_image(xsc, idx) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_inc_image_use(xsc, 0) == XRT_SUCCESS);
+
+	// Cycle 1 and 2 -> FIFO [0, 1, 2] with pinned image 0 at the FIFO head.
+	CHECK(xrt_swapchain_acquire_image(xsc, &idx) == XRT_SUCCESS && idx == 1);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, idx) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_release_image(xsc, idx) == XRT_SUCCESS);
+
+	CHECK(xrt_swapchain_acquire_image(xsc, &idx) == XRT_SUCCESS && idx == 2);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, idx) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_release_image(xsc, idx) == XRT_SUCCESS);
+
+	// Next acquire MUST skip pinned image 0 and return free image 1, then free image 2.
+	uint32_t first_free = UINT32_MAX;
+	uint32_t second_free = UINT32_MAX;
+	CHECK(xrt_swapchain_acquire_image(xsc, &first_free) == XRT_SUCCESS && first_free == 1);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, first_free) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_acquire_image(xsc, &second_free) == XRT_SUCCESS && second_free == 2);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, second_free) == XRT_SUCCESS);
+
+	CHECK(xrt_swapchain_release_image(xsc, first_free) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_release_image(xsc, second_free) == XRT_SUCCESS);
+	// FIFO is now [0, 1, 2]. Pin 1 and 2 as well -> all busy -> must fall back to original head 0.
+	CHECK(xrt_swapchain_inc_image_use(xsc, 1) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_inc_image_use(xsc, 2) == XRT_SUCCESS);
+
+	uint32_t all_busy_0 = UINT32_MAX;
+	uint32_t all_busy_1 = UINT32_MAX;
+	uint32_t all_busy_2 = UINT32_MAX;
+	CHECK(xrt_swapchain_acquire_image(xsc, &all_busy_0) == XRT_SUCCESS && all_busy_0 == 0);
+	CHECK(xrt_swapchain_acquire_image(xsc, &all_busy_1) == XRT_SUCCESS && all_busy_1 == 1);
+	CHECK(xrt_swapchain_acquire_image(xsc, &all_busy_2) == XRT_SUCCESS && all_busy_2 == 2);
+	CHECK(xrt_swapchain_acquire_image(xsc, &idx) == XRT_ERROR_NO_IMAGE_AVAILABLE);
+
+	CHECK(xrt_swapchain_release_image(xsc, all_busy_0) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_release_image(xsc, all_busy_1) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_release_image(xsc, all_busy_2) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_dec_image_use(xsc, 0) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_dec_image_use(xsc, 1) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_dec_image_use(xsc, 2) == XRT_SUCCESS);
+	return true;
+}
+
+// Regression test for P1.1, FIFO forward progress, and progress->scheduled->delivered pinning:
+// exercises real acquire_image/wait_image/release_image cycling end-to-end and proves an image
+// stays protected from initial acceptance in progress through scheduled, delivered, and repeated
+// compositor presentation, while FIFO acquire skips pinned images so forward progress never stalls.
 bool test_multi_delivered_protects_gap_before_repeated_layer()
 {
 	test_multi_env env;
@@ -483,7 +543,13 @@ bool test_multi_delivered_protects_gap_before_repeated_layer()
 	xrt_swapchain * xsc = tsc.base();
 	xrt_device dummy_dev{};
 
-	// Submit Frame A referencing image 0 into multi_compositor (no fence -> immediate scheduled).
+	// Client acquires image 0 via real FIFO acquire/wait/release.
+	uint32_t img_a = UINT32_MAX;
+	CHECK(xrt_swapchain_acquire_image(xsc, &img_a) == XRT_SUCCESS && img_a == 0);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, img_a) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_release_image(xsc, img_a) == XRT_SUCCESS);
+
+	// Submit Frame A referencing image 0 into multi_compositor.
 	xrt_layer_frame_data frame_a{};
 	frame_a.frame_id = 1;
 	frame_a.display_time_ns = 1'000'000'000;
@@ -492,10 +558,18 @@ bool test_multi_delivered_protects_gap_before_repeated_layer()
 	xrt_layer_data proj_a{};
 	proj_a.type = XRT_LAYER_PROJECTION;
 	proj_a.view_count = 2;
-	proj_a.proj.v[0].sub.image_index = 0;
-	proj_a.proj.v[1].sub.image_index = 0;
+	proj_a.proj.v[0].sub.image_index = img_a;
+	proj_a.proj.v[1].sub.image_index = img_a;
 	CHECK(xrt_comp_layer_projection(mc_xc, &dummy_dev, views, &proj_a) == XRT_SUCCESS);
+
+	// First-delivery race check: image 0 must ALREADY be pinned in mc->progress before commit!
+	CHECK(tsc.sc.images[0].use_count > 0);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, 0) == XRT_TIMEOUT);
+
+	// Commit moves Frame A from progress -> scheduled: pin transfers with zero drop.
 	CHECK(xrt_comp_layer_commit(mc_xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
+	CHECK(tsc.sc.images[0].use_count > 0);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, 0) == XRT_TIMEOUT);
 
 	// Deliver Frame A into mc->delivered under list_and_timing_lock.
 	os_mutex_lock(&env.msc.list_and_timing_lock);
@@ -503,20 +577,17 @@ bool test_multi_delivered_protects_gap_before_repeated_layer()
 	os_mutex_unlock(&env.msc.list_and_timing_lock);
 	CHECK(tsc.sc.images[0].use_count > 0);
 
-	// WiVRn compositor pins Frame A into slot 0 for GPU read.
+	// WiVRn compositor pins Frame A into slot 0 for GPU read, then Worker 0 unpins slot 0.
 	comp_layer_accum accum_a{};
 	comp_layer_accum_begin(&accum_a, &frame_a);
 	comp_layer_accum_projection(&accum_a, views, &proj_a);
 
 	swapchain_pin_set slot0;
 	CHECK(slot0.pin_layers(accum_a));
-
-	// Frame A GPU read finishes and Worker 0 unpins slot 0.
 	slot0.unpin();
 
-	// CRITICAL GAP (P1.1): even though slot 0 finished and unpinned, mc->delivered
-	// still holds Frame A so a repeated layer can still read image 0. Client
-	// wait_image(0) MUST still block/timeout and never overwrite image 0!
+	// CRITICAL GAP: mc->delivered still holds Frame A so a repeated layer can still
+	// read image 0. Direct wait_image(0) MUST still block/timeout.
 	CHECK(tsc.sc.images[0].use_count > 0);
 	CHECK(xrt_swapchain_wait_image(xsc, 15 * U_TIME_1MS_IN_NS, 0) == XRT_TIMEOUT);
 
@@ -524,7 +595,25 @@ bool test_multi_delivered_protects_gap_before_repeated_layer()
 	swapchain_pin_set slot1;
 	CHECK(slot1.pin_layers(accum_a));
 
-	// Client starts blocking wait on image 0 while Frame B (image 1) is delivered.
+	// Client cycles images 1 and 2 via real acquire/wait/release without replacing
+	// delivered, pushing pinned image 0 to the FIFO head ([0, 1, 2]).
+	uint32_t tmp = UINT32_MAX;
+	CHECK(xrt_swapchain_acquire_image(xsc, &tmp) == XRT_SUCCESS && tmp == 1);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, tmp) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_release_image(xsc, tmp) == XRT_SUCCESS);
+
+	CHECK(xrt_swapchain_acquire_image(xsc, &tmp) == XRT_SUCCESS && tmp == 2);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, tmp) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_release_image(xsc, tmp) == XRT_SUCCESS);
+
+	// Now pinned image 0 is at the FIFO head! Real acquire_image MUST skip pinned
+	// image 0 and hand out free image 1 so the client can render Frame B immediately!
+	uint32_t img_b = UINT32_MAX;
+	CHECK(xrt_swapchain_acquire_image(xsc, &img_b) == XRT_SUCCESS && img_b == 1);
+	CHECK(xrt_swapchain_wait_image(xsc, 0, img_b) == XRT_SUCCESS);
+	CHECK(xrt_swapchain_release_image(xsc, img_b) == XRT_SUCCESS);
+
+	// Start blocking waiter on image 0 while Frame B (image 1) is submitted & delivered.
 	std::atomic<bool> waiter_done{false};
 	std::atomic<xrt_result_t> wait_result{XRT_ERROR_VULKAN};
 	std::thread client_waiter([&] {
@@ -532,16 +621,13 @@ bool test_multi_delivered_protects_gap_before_repeated_layer()
 		waiter_done.store(true, std::memory_order_release);
 	});
 
-	// Client renders into image 1 (which is unpinned -> wait_image succeeds immediately!)
-	// and submits Frame B.
-	CHECK(xrt_swapchain_wait_image(xsc, 0, 1) == XRT_SUCCESS);
 	xrt_layer_frame_data frame_b{};
 	frame_b.frame_id = 2;
 	frame_b.display_time_ns = 2'000'000'000;
 	CHECK(xrt_comp_layer_begin(mc_xc, &frame_b) == XRT_SUCCESS);
 	xrt_layer_data proj_b = proj_a;
-	proj_b.proj.v[0].sub.image_index = 1;
-	proj_b.proj.v[1].sub.image_index = 1;
+	proj_b.proj.v[0].sub.image_index = img_b;
+	proj_b.proj.v[1].sub.image_index = img_b;
 	CHECK(xrt_comp_layer_projection(mc_xc, &dummy_dev, views, &proj_b) == XRT_SUCCESS);
 	CHECK(xrt_comp_layer_commit(mc_xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
 
@@ -562,7 +648,7 @@ bool test_multi_delivered_protects_gap_before_repeated_layer()
 	CHECK(wait_result.load(std::memory_order_acquire) == XRT_SUCCESS);
 	CHECK(tsc.sc.images[0].use_count == 0);
 
-	// Verify 1-image static swapchain is NEVER pinned by mc->delivered (no deadlock).
+	// Verify 1-image static swapchain is NEVER pinned by multi_compositor (no deadlock).
 	test_comp_swapchain static_tsc(1, true);
 	xrt_swapchain * static_xsc = static_tsc.base();
 	xrt_layer_frame_data frame_c{};
@@ -573,6 +659,7 @@ bool test_multi_delivered_protects_gap_before_repeated_layer()
 	quad_static.type = XRT_LAYER_QUAD;
 	quad_static.quad.sub.image_index = 0;
 	CHECK(xrt_comp_layer_quad(mc_xc, &dummy_dev, static_xsc, &quad_static) == XRT_SUCCESS);
+	CHECK(static_tsc.sc.images[0].use_count == 0);
 	CHECK(xrt_comp_layer_commit(mc_xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
 	os_mutex_lock(&env.msc.list_and_timing_lock);
 	multi_compositor_deliver_any_frames(mc, frame_c.display_time_ns);
@@ -581,25 +668,61 @@ bool test_multi_delivered_protects_gap_before_repeated_layer()
 	CHECK(tsc.sc.images[1].use_count == 0);
 	CHECK(xrt_swapchain_wait_image(static_xsc, 0, 0) == XRT_SUCCESS);
 
-	// Re-deliver image 2, then verify end_session clears delivered and unpins image 2.
-	xrt_layer_frame_data frame_d{};
-	frame_d.frame_id = 4;
-	frame_d.display_time_ns = 4'000'000'000;
-	CHECK(xrt_comp_layer_begin(mc_xc, &frame_d) == XRT_SUCCESS);
-	xrt_layer_data proj_d = proj_a;
-	proj_d.proj.v[0].sub.image_index = 2;
-	proj_d.proj.v[1].sub.image_index = 2;
-	CHECK(xrt_comp_layer_projection(mc_xc, &dummy_dev, views, &proj_d) == XRT_SUCCESS);
-	CHECK(xrt_comp_layer_commit(mc_xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
-	os_mutex_lock(&env.msc.list_and_timing_lock);
-	multi_compositor_deliver_any_frames(mc, frame_d.display_time_ns);
-	os_mutex_unlock(&env.msc.list_and_timing_lock);
+	// Verify aborted progress slot unpins cleanly when a new layer_begin arrives.
+	xrt_layer_frame_data frame_abort{};
+	frame_abort.frame_id = 4;
+	frame_abort.display_time_ns = 4'000'000'000;
+	CHECK(xrt_comp_layer_begin(mc_xc, &frame_abort) == XRT_SUCCESS);
+	xrt_layer_data proj_abort = proj_a;
+	proj_abort.proj.v[0].sub.image_index = 2;
+	proj_abort.proj.v[1].sub.image_index = 2;
+	CHECK(xrt_comp_layer_projection(mc_xc, &dummy_dev, views, &proj_abort) == XRT_SUCCESS);
 	CHECK(tsc.sc.images[2].use_count > 0);
 
+	// Start a new frame without committing frame_abort -> image 2 must unpin!
+	xrt_layer_frame_data frame_sched1{};
+	frame_sched1.frame_id = 5;
+	frame_sched1.display_time_ns = 1; // in the past -> replaceable in scheduled
+	CHECK(xrt_comp_layer_begin(mc_xc, &frame_sched1) == XRT_SUCCESS);
+	CHECK(tsc.sc.images[2].use_count == 0);
+
+	// Verify overwriting an undelivered scheduled slot unpins the replaced frame.
+	xrt_layer_data proj_s1 = proj_a;
+	proj_s1.proj.v[0].sub.image_index = 0;
+	proj_s1.proj.v[1].sub.image_index = 0;
+	CHECK(xrt_comp_layer_projection(mc_xc, &dummy_dev, views, &proj_s1) == XRT_SUCCESS);
+	CHECK(xrt_comp_layer_commit(mc_xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
+	CHECK(tsc.sc.images[0].use_count > 0);
+
+	xrt_layer_frame_data frame_sched2{};
+	frame_sched2.frame_id = 6;
+	frame_sched2.display_time_ns = 2;
+	CHECK(xrt_comp_layer_begin(mc_xc, &frame_sched2) == XRT_SUCCESS);
+	xrt_layer_data proj_s2 = proj_a;
+	proj_s2.proj.v[0].sub.image_index = 2;
+	proj_s2.proj.v[1].sub.image_index = 2;
+	CHECK(xrt_comp_layer_projection(mc_xc, &dummy_dev, views, &proj_s2) == XRT_SUCCESS);
+	CHECK(xrt_comp_layer_commit(mc_xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
+	CHECK(tsc.sc.images[0].use_count == 0);
+	CHECK(tsc.sc.images[2].use_count > 0);
+
+	// Verify end_session clears scheduled + delivered and unpins image 2.
 	CHECK(xrt_comp_end_session(mc_xc) == XRT_SUCCESS);
 	CHECK(tsc.sc.images[2].use_count == 0);
 
+	// Verify destroy also unpins any active progress/scheduled/delivered pins cleanly.
+	CHECK(xrt_comp_begin_session(mc_xc, &bsi) == XRT_SUCCESS);
+	xrt_layer_frame_data frame_teardown{};
+	frame_teardown.frame_id = 7;
+	frame_teardown.display_time_ns = 7'000'000'000;
+	CHECK(xrt_comp_layer_begin(mc_xc, &frame_teardown) == XRT_SUCCESS);
+	CHECK(xrt_comp_layer_projection(mc_xc, &dummy_dev, views, &proj_s2) == XRT_SUCCESS);
+	CHECK(tsc.sc.images[2].use_count > 0);
+
 	xrt_comp_destroy(&mc_xc);
+	CHECK(tsc.sc.images[0].use_count == 0);
+	CHECK(tsc.sc.images[1].use_count == 0);
+	CHECK(tsc.sc.images[2].use_count == 0);
 	CHECK(xsc->reference.count == 1);
 	CHECK(static_xsc->reference.count == 1);
 	return true;
@@ -803,6 +926,8 @@ int main()
 	if (!test_comp_swapchain_no_double_unlock_under_contention(false))
 		return 1;
 	if (!test_pin_set_normal_and_dedup_layers())
+		return 1;
+	if (!test_fifo_acquire_skips_pinned_and_preserves_order())
 		return 1;
 	if (!test_multi_delivered_protects_gap_before_repeated_layer())
 		return 1;

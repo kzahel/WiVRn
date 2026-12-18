@@ -261,7 +261,24 @@ void video_encoder::present_image(vk::Image y_cbcr, vk::SemaphoreSubmitInfo info
 		return;
 	}
 	state[present_slot] = busy;
-	return present_image(y_cbcr, info, present_slot, frame_index);
+	try
+	{
+		present_image(y_cbcr, info, present_slot, frame_index);
+	}
+	catch (...)
+	{
+		cancel_present();
+		throw;
+	}
+}
+
+void video_encoder::cancel_present() noexcept
+{
+	// Only invoked on the compositor thread before the encoder worker is woken
+	// for this slot, so present_slot and state[present_slot] are not racing encode().
+	state[present_slot] = idle;
+	state[present_slot].notify_all();
+	present_slot = (present_slot + num_slots - 1) % num_slots;
 }
 
 void video_encoder::encode(wivrn_session & cnx,
