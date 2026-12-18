@@ -28,6 +28,7 @@
 #include "foveation.h"
 #include "layer_squasher.h"
 #include "pacer.h"
+#include "swapchain_pin.h"
 #include "utils/wivrn_vk_bundle.h"
 
 #include "main/comp_compositor.h"
@@ -64,6 +65,7 @@ public:
 		bool has_pending_timestamps = false;
 		to_headset::video_stream_data_shard::view_info_t view_info{};
 		uint64_t frame_index;
+		swapchain_pin_set pinned_images;
 	};
 
 private:
@@ -168,7 +170,9 @@ private:
 	}
 
 	int acquire_image();
+	bool wait_for_slot_semaphore(uint64_t value, uint64_t timeout_ns);
 	bool wait_for_image(image &);
+	void wait_and_unpin(image &, std::stop_token);
 
 	void encoder_work(std::stop_token, unsigned worker);
 

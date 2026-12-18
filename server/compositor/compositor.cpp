@@ -365,6 +365,38 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		slot.busy = false;
 		return drop();
 	}
+
+	// Pin all referenced client swapchain images before submitting GPU reads,
+	// and guarantee exact 1:1 unpinning on any unwind before encoder handoff.
+	slot.pinned_images.pin_layers(layer_accum);
+	bool submitted = false;
+	bool dispatched = false;
+	struct commit_unwind
+	{
+		compositor * self;
+		image & slot;
+		bool & submitted;
+		bool & dispatched;
+		~commit_unwind()
+		{
+			if (dispatched)
+				return;
+			if (submitted)
+			{
+				try
+				{
+					if (not self->wait_for_slot_semaphore(slot.sem_value, U_TIME_1S_IN_NS))
+						self->vk.device.waitIdle();
+				}
+				catch (...)
+				{
+				}
+			}
+			slot.pinned_images.unpin();
+			slot.busy = false;
+		}
+	} unwind{this, slot, submitted, dispatched};
+
 	auto & cmd = slot.cmd;
 	auto & query_pool = slot.query_pool;
 	auto & squasher = slot.squasher;
@@ -550,6 +582,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	}
 
 	slot.sem_value = sem_info.value;
+	submitted = true;
 	slot.has_pending_timestamps = true;
 
 	pacer.mark_timing_point(COMP_TARGET_TIMING_POINT_SUBMIT_END, frame.rendering.id, os_monotonic_get_ns());
@@ -574,6 +607,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		assert(previous == -1);
 		encode_requests[worker].notify_one();
 	}
+	dispatched = true;
 	submit_lock.unlock();
 
 #ifdef XRT_FEATURE_RENDERDOC
@@ -586,13 +620,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	// Wait for the previous submission (never the one just submitted) before
 	// destroying retired client swapchains so no in-flight GPU read can race.
 	const uint64_t previous_sem = sem_info.value - 1;
-	if (previous_sem == 0 or
-	    vk.device.waitSemaphores(vk::SemaphoreWaitInfo{
-	                                     .semaphoreCount = 1,
-	                                     .pSemaphores = &*sem,
-	                                     .pValues = &previous_sem,
-	                             },
-	                             U_TIME_1S_IN_NS) == vk::Result::eSuccess)
+	if (previous_sem == 0 or wait_for_slot_semaphore(previous_sem, U_TIME_1S_IN_NS))
 	{
 		comp_swapchain_shared_garbage_collect(&cscs);
 	}
@@ -667,21 +695,31 @@ xrt_result_t compositor::get_view_config(
 	return XRT_ERROR_UNSUPPORTED_VIEW_TYPE;
 }
 
-bool compositor::wait_for_image(image & slot)
+bool compositor::wait_for_slot_semaphore(uint64_t value, uint64_t timeout_ns)
 {
-	if (not slot.sem_value)
-		return true;
-
 	const vk::SemaphoreWaitInfo wait{
 	        .semaphoreCount = 1,
 	        .pSemaphores = &*sem,
-	        .pValues = &slot.sem_value,
+	        .pValues = &value,
 	};
-	if (vk.device.waitSemaphores(wait, U_TIME_1S_IN_NS) == vk::Result::eTimeout)
+	return vk.device.waitSemaphores(wait, timeout_ns) == vk::Result::eSuccess;
+}
+
+bool compositor::wait_for_image(image & slot)
+{
+	if (not slot.sem_value)
+	{
+		slot.pinned_images.unpin();
+		return true;
+	}
+
+	if (not wait_for_slot_semaphore(slot.sem_value, U_TIME_1S_IN_NS))
 	{
 		U_LOG_IFL_W(log_level, "compositor timeout");
 		return false;
 	}
+
+	slot.pinned_images.unpin();
 
 	if (slot.has_pending_timestamps)
 	{
@@ -715,6 +753,43 @@ unsigned compositor::encoder_thread_count() const
 	return settings[0].encoder_name == encoder_videotoolbox ? 3 : 1;
 }
 
+void compositor::wait_and_unpin(image & slot, std::stop_token tok)
+{
+	if (not slot.pinned_images.has_pins())
+		return;
+
+	const uint64_t sem_value = slot.sem_value;
+	if (sem_value == 0)
+	{
+		slot.pinned_images.unpin();
+		return;
+	}
+
+	try
+	{
+		// Wait in bounded slices so stop() is responsive while still unpinning
+		// as soon as the compositor compute shader finishes reading the client
+		// swapchain images (typically < 1 ms).
+		constexpr uint64_t slice_ns = 100 * U_TIME_1MS_IN_NS;
+		constexpr int max_slices = 50; // 5s total, matching wait_encoders_idle
+		for (int attempt = 0; attempt < max_slices; ++attempt)
+		{
+			if (wait_for_slot_semaphore(sem_value, slice_ns))
+			{
+				slot.pinned_images.unpin();
+				return;
+			}
+			if (tok.stop_requested())
+				return;
+		}
+		U_LOG_IFL_W(log_level, "Timed out waiting to unpin swapchain images for frame %llu", (unsigned long long)slot.frame_index);
+	}
+	catch (const std::exception & e)
+	{
+		U_LOG_W("swapchain unpin wait error: %s", e.what());
+	}
+}
+
 void compositor::encoder_work(std::stop_token tok, unsigned worker)
 {
 	auto & request = encode_requests[worker];
@@ -728,6 +803,11 @@ void compositor::encoder_work(std::stop_token tok, unsigned worker)
 		assert(req >= 0 && req < images.size());
 		auto & image = images[req];
 		wivrn::trace::scope trace_iter(wivrn::trace::cpu_track::compositor, worker, image.frame_index, "encoder_work iter");
+
+		// Unpin client swapchain images as soon as slot.cmd completes on GPU,
+		// before video encoding finishes and independent of future layer_commit calls.
+		if (worker == 0)
+			wait_and_unpin(image, tok);
 
 		auto encode = [&](video_encoder & encoder) {
 			if (encoder.stream_idx < 2 || image.view_info.alpha)
@@ -973,6 +1053,8 @@ compositor::~compositor()
 	u_var_remove_root(this);
 	stop();
 	vk.device.waitIdle();
+	for (auto & slot: images)
+		slot.pinned_images.unpin();
 	struct comp_base * c_base = this;
 	comp_swapchain_shared_garbage_collect(&cscs);
 	comp_swapchain_shared_destroy(&cscs, &c_base->vk);
