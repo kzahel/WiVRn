@@ -1,5 +1,6 @@
 #pragma once
 
+#include "encoder_settings.h"
 #include "video_encoder.h"
 #include "vk/allocation.h"
 
@@ -38,7 +39,12 @@ class video_encoder_videotoolbox : public video_encoder
 	wivrn::vk_bundle & vk;
 	const bool alpha;
 	const bool ten_bit;
-	VTCompressionSessionRef session = nullptr;
+	const videotoolbox_options options;
+	const CMVideoCodecType codec;
+	const OSType format;
+	uint32_t current_bitrate;
+	videotoolbox_options::mode current_mode;
+	VTCompressionSessionRef active_session = nullptr;
 	vk::raii::CommandPool cmd_pool = nullptr;
 	std::array<input, num_slots> inputs;
 	std::unique_ptr<apple_vulkan_metal_bridge> bridge;
@@ -47,9 +53,10 @@ class video_encoder_videotoolbox : public video_encoder
 	CMTime frame_duration = kCMTimeInvalid;
 
 	void close_session();
-	void configure_session(const encoder_settings &);
+	void create_session(float fps);
+	void configure_session(VTCompressionSessionRef, float fps);
 	void update_frame_rate(float fps);
-	void update_bitrate(uint32_t bitrate_bps);
+	void update_bitrate(VTCompressionSessionRef, uint32_t bitrate_bps);
 	void copy_pixels(uint8_t slot);
 
 	static void output_callback(void *, void *, OSStatus, VTEncodeInfoFlags, CMSampleBufferRef);

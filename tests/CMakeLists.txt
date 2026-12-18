@@ -11,3 +11,8 @@ target_link_libraries(test_pose_list PRIVATE
     Eigen3::Eigen wivrn-common wivrn-external
 )
 add_test(NAME test_pose_list COMMAND test_pose_list)
+
+add_executable(test_videotoolbox_options test_videotoolbox_options.cpp)
+target_include_directories(test_videotoolbox_options PRIVATE ../server)
+target_link_libraries(test_videotoolbox_options PRIVATE xrt-external-openxr wivrn-common)
+add_test(NAME test_videotoolbox_options COMMAND test_videotoolbox_options)

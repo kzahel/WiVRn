@@ -79,11 +79,24 @@ void print_encoders(const std::array<wivrn::encoder_settings, 3> & encoders)
 {
 	std::stringstream str;
 	str << "Encoder configuration:";
-	for (auto & encoder: encoders)
+	for (size_t i = 0; i < encoders.size(); ++i)
 	{
+		const auto & encoder = encoders[i];
 		str << "\n\t* " << encoder.encoder_name << " (" << magic_enum::enum_name(encoder.codec) << " " << encoder.bit_depth << "-bit)"
 		    << "\n\t  size: " << encoder.width << "x" << encoder.height
 		    << "\n\t  bitrate: " << int(encoder.bitrate / 100'000) / 10. << "Mbit/s";
+#if WIVRN_USE_VIDEOTOOLBOX
+		if (encoder.encoder_name == encoder_videotoolbox)
+		{
+			const auto & vt = encoder.videotoolbox;
+			str << "\n\t  stream " << i << " @ " << encoder.fps << " Hz, mode: ";
+			str << magic_enum::enum_name(vt.effective(encoder.fps));
+			if (vt.selected == videotoolbox_options::automatic)
+				str << " (auto)";
+			if (i == 2)
+				str << ", alpha (all IDR)";
+		}
+#endif
 	}
 	U_LOG_I("%s", str.str().c_str());
 }
@@ -349,9 +362,16 @@ std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle & bundle, 
 
 		const auto hevc = std::ranges::find(info.supported_codecs, video_codec::h265, &video_codec_capability::codec);
 		const bool main10 = bit_depth != 8 and hevc != info.supported_codecs.end() and hevc->supports_10bit;
-		for (auto & encoder: res)
+		for (size_t i = 0; i < res.size(); ++i)
+		{
+			auto & encoder = res[i];
 			encoder.bit_depth = main10 and encoder.codec == video_codec::h265 ? 10 : 8;
+			encoder.videotoolbox = videotoolbox_options::parse(encoder.options, encoder.codec, i == 2, [i](const std::string & warning) {
+				U_LOG_W("VideoToolbox stream %zu: %s", i, warning.c_str());
+			});
+		}
 		split_bitrate(res, settings.bitrate_bps);
+		res[2].bitrate = std::max<uint64_t>(res[2].bitrate, videotoolbox_options::alpha_bitrate_floor);
 		return res;
 	}
 #endif

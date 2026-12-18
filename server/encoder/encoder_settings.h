@@ -30,6 +30,51 @@ namespace wivrn
 struct vk_bundle;
 class wivrn_session;
 
+// Keep mode selection independent of the Apple frameworks so that all
+// server builds can test it. Only automatic HEVC eyes change with fps.
+struct videotoolbox_options
+{
+	static constexpr uint32_t alpha_bitrate_floor = 5'000'000;
+
+	enum mode
+	{
+		automatic,
+		low_latency,
+		quality,
+		speed,
+	};
+	mode selected = low_latency;
+
+	mode effective(float fps) const
+	{
+		if (selected == automatic)
+			return fps >= 100 ? speed : quality;
+		return selected;
+	}
+
+	static videotoolbox_options parse(const std::map<std::string, std::string> & options, video_codec codec, bool alpha, auto warn)
+	{
+		videotoolbox_options result;
+		if (codec == h265 and not alpha)
+			result.selected = automatic;
+
+		for (const auto & [key, value]: options)
+		{
+			if (key != "mode")
+				warn("unknown option '" + key + "', ignoring");
+			else if (value == "auto")
+				continue;
+			else if (value == "low_latency")
+				result.selected = low_latency;
+			else if (codec == h265 and (value == "speed" or value == "quality"))
+				result.selected = value == "speed" ? speed : quality;
+			else
+				warn("invalid mode '" + value + "' (auto, low_latency, or HEVC speed/quality), using auto");
+		}
+		return result;
+	}
+};
+
 struct encoder_settings
 {
 	uint16_t width;
@@ -43,6 +88,7 @@ struct encoder_settings
 	std::map<std::string, std::string> options; // additional encoder-specific configuration
 	int bit_depth;
 	std::optional<std::string> device;
+	videotoolbox_options videotoolbox{};
 };
 
 std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle &, wivrn_session &);
