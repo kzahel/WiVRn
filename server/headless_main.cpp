@@ -11,24 +11,30 @@
 #include "driver/configuration.h"
 #include "driver/wivrn_connection.h"
 #include "ipc_server_cb.h"
+#include "protocol_version.h"
 #include "utils/overloaded.h"
 #include "util/u_file.h"
 #include "util/u_trace_marker.h"
 #include "xrt/xrt_config_build.h"
 #include "version.h"
+#include "wivrn_config.h"
 #include "wivrn_ipc.h"
 #include "wivrn_packets.h"
 #include "wivrn_sockets.h"
 
 #include "server/ipc_server_interface.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cinttypes>
 #include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <optional>
 #include <random>
 #include <stop_token>
@@ -36,6 +42,7 @@
 #include <thread>
 
 #if defined(_WIN32)
+#include "mdns_windows.h"
 #include <windows.h>
 using control_pollfd = WSAPOLLFD;
 
@@ -157,15 +164,119 @@ bool env_flag(const char * name)
 	return !v.empty() && v != "0" && v != "false" && v != "FALSE" && v != "no";
 }
 
+#if defined(_WIN32) && WIVRN_USE_WASAPI
+constexpr bool default_enable_audio = true;
+#else
+constexpr bool default_enable_audio = false;
+#endif
+
+// Like the Avahi publication of the full server: advertise _wivrn._tcp
+// while waiting for a headset, withdraw it while a headset is connected.
+class service_publisher
+{
+public:
+	void enable()
+	{
+		std::lock_guard lock(mutex);
+		enabled = true;
+	}
+
+	// Withdraws the service and ignores later publish() calls.
+	void disable()
+	{
+		std::lock_guard lock(mutex);
+		enabled = false;
+#ifdef _WIN32
+		publisher.reset();
+#endif
+	}
+
+	void publish()
+	{
+		std::lock_guard lock(mutex);
+#ifdef _WIN32
+		if (!enabled || publisher)
+			return;
+
+		wivrn::configuration config;
+		if (config.publication == wivrn::service_publication::none)
+		{
+			std::cerr << "mDNS: service publication disabled by configuration\n";
+			enabled = false;
+			return;
+		}
+
+		// Same TXT records as the Avahi publication in main.cpp.
+		char protocol_string[17];
+		snprintf(protocol_string, sizeof(protocol_string), "%016" PRIx64, wivrn::protocol_version);
+		std::map<std::string, std::string> txt = {
+		        {"protocol", protocol_string},
+		        {"version", wivrn::display_version()},
+		        {"cookie", wivrn::server_cookie()},
+		};
+		try
+		{
+			publisher.emplace(config.hostname, "_wivrn._tcp", uint16_t(config.port), txt);
+		}
+		catch (const std::exception & e)
+		{
+			std::cerr << "mDNS: cannot publish _wivrn._tcp (" << e.what()
+			          << "), direct and USB connections still work\n";
+		}
+#endif
+	}
+
+	void unpublish()
+	{
+		std::lock_guard lock(mutex);
+#ifdef _WIN32
+		publisher.reset();
+#endif
+	}
+
+private:
+	std::mutex mutex;
+	bool enabled = false;
+#ifdef _WIN32
+	std::optional<wivrn::mdns_publisher> publisher;
+#endif
+};
+
+service_publisher mdns;
+
+// Withdraws the service on every exit path of main, before static teardown.
+struct service_publisher_scope
+{
+	explicit service_publisher_scope(bool enable)
+	{
+		if (enable)
+			mdns.enable();
+	}
+	~service_publisher_scope()
+	{
+		mdns.disable();
+	}
+};
+
 void
 print_usage(const char * argv0)
 {
-	std::cerr << "Usage: " << argv0 << " [--config FILE] [--no-encrypt] [--enable-audio] [--pin NNNNNN] [--help]\n";
+	std::cerr << "Usage: " << argv0 << " [--config FILE] [--no-encrypt] [--enable-audio|--no-audio] [--no-mdns] [--pin NNNNNN] [--help]\n";
 }
 
-bool
-parse_args(int argc, char * argv[], std::optional<std::filesystem::path> & config_file, bool & no_encrypt, bool & enable_audio, std::string & pin)
+struct options
 {
+	std::optional<std::filesystem::path> config_file;
+	bool no_encrypt = env_flag("WIVRN_NO_ENCRYPT");
+	bool enable_audio = default_enable_audio;
+	bool publish = true;
+	std::string pin;
+};
+
+bool
+parse_args(int argc, char * argv[], options & opts)
+{
+	auto & [config_file, no_encrypt, enable_audio, publish, pin] = opts;
 	for (int i = 1; i < argc; ++i)
 	{
 		std::string_view arg = argv[i];
@@ -192,6 +303,18 @@ parse_args(int argc, char * argv[], std::optional<std::filesystem::path> & confi
 		if (arg == "--enable-audio")
 		{
 			enable_audio = true;
+			continue;
+		}
+
+		if (arg == "--no-audio")
+		{
+			enable_audio = false;
+			continue;
+		}
+
+		if (arg == "--no-mdns")
+		{
+			publish = false;
 			continue;
 		}
 
@@ -250,9 +373,11 @@ log_control_packet(const from_monado::packets & packet)
 	                },
 	                [](const from_monado::headset_connected &) {
 		                std::cerr << "Monado-side session reported headset connected\n";
+		                mdns.unpublish();
 	                },
 	                [](const from_monado::headset_disconnected &) {
 		                std::cerr << "Monado-side session reported headset disconnected\n";
+		                mdns.publish();
 	                },
 	                [](const from_monado::server_error & err) {
 		                std::cerr << "Server error from session: " << err.where << ": " << err.message << "\n";
@@ -324,13 +449,28 @@ ensure_ipc_socket_directory()
 }
 #endif
 
+// Incorrect PINs delay the next attempt by 1, 2, 4 ... 60 s. After the
+// limit, pairing stays closed until restart so a PIN cannot be brute-forced.
+constexpr int max_pin_failures = 10;
+constexpr std::chrono::milliseconds max_pin_delay = std::chrono::seconds(60);
+
+void
+sleep_unless_stopped(std::stop_token stop_token, std::chrono::milliseconds duration)
+{
+	auto deadline = std::chrono::steady_clock::now() + duration;
+	while (!stop_token.stop_requested() && std::chrono::steady_clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+}
+
 int
 wait_for_initial_connection(std::stop_token stop_token, wivrn::wivrn_connection::encryption_state state, const std::string & pin)
 {
 	wivrn::configuration config;
 	headset_listener = std::make_unique<wivrn::TCPListener>(config.port);
 	headset_listen_socket = headset_listener->get_fd();
+	mdns.publish();
 
+	int pin_failures = 0;
 	while (!stop_token.stop_requested())
 	{
 		try
@@ -352,12 +492,24 @@ wait_for_initial_connection(std::stop_token stop_token, wivrn::wivrn_connection:
 #endif
 			auto tcp = headset_listener->accept().first;
 			connection = std::make_unique<wivrn::wivrn_connection>(stop_token, state, pin, std::move(tcp));
+			connection->disable_pairing();
 			std::cerr << "Initial headset handshake completed\n";
 			return EXIT_SUCCESS;
 		}
 		catch (const wivrn::incorrect_pin &)
 		{
-			std::cerr << "Incorrect pairing PIN, waiting for another connection attempt\n";
+			++pin_failures;
+			if (pin_failures >= max_pin_failures)
+			{
+				state = wivrn::wivrn_connection::encryption_state::enabled;
+				std::cerr << "Incorrect pairing PIN " << pin_failures
+				          << " times, pairing disabled until restart (known headsets may still connect)\n";
+				continue;
+			}
+			auto delay = std::min<std::chrono::milliseconds>(std::chrono::seconds(1 << std::min(pin_failures - 1, 6)), max_pin_delay);
+			std::cerr << "Incorrect pairing PIN (" << pin_failures << "/" << max_pin_failures
+			          << "), next attempt allowed in " << delay.count() / 1000 << " s\n";
+			sleep_unless_stopped(stop_token, delay);
 		}
 		catch (const std::exception & e)
 		{
@@ -372,14 +524,12 @@ wait_for_initial_connection(std::stop_token stop_token, wivrn::wivrn_connection:
 int
 main(int argc, char * argv[]) try
 {
-	std::optional<std::filesystem::path> config_file;
-	bool no_encrypt = env_flag("WIVRN_NO_ENCRYPT");
-	std::string pin;
+	options opts;
 	if (const char * value = std::getenv("WIVRN_PAIRING_PIN"))
-		pin = value;
-	bool enable_audio = false;
-	if (!parse_args(argc, argv, config_file, no_encrypt, enable_audio, pin))
+		opts.pin = value;
+	if (!parse_args(argc, argv, opts))
 		return EXIT_SUCCESS;
+	auto & [config_file, no_encrypt, enable_audio, publish, pin] = opts;
 
 	if (!pin.empty() && (pin.size() != 6 || pin.find_first_not_of("0123456789") != std::string::npos))
 		throw std::invalid_argument("Pairing PIN must be exactly six digits");
@@ -388,6 +538,9 @@ main(int argc, char * argv[]) try
 
 	std::cerr << "WiVRn " << wivrn::display_version() << " headless host starting\n";
 	std::cerr << "Headless audio " << (enable_audio ? "enabled" : "disabled") << "\n";
+#ifdef _WIN32
+	std::cerr << "mDNS service publication " << (publish ? "enabled" : "disabled") << "\n";
+#endif
 
 	try
 	{
@@ -406,6 +559,7 @@ main(int argc, char * argv[]) try
 	console_control console;
 	std::jthread monitor(monitor_stop, stop_source);
 #endif
+	service_publisher_scope publication(publish);
 	std::jthread control_thread(drain_control_packets);
 
 	u_trace_marker_init();
@@ -430,6 +584,7 @@ main(int argc, char * argv[]) try
 	// Publish its pipe only after a successful headset handshake.
 	if (wait_for_initial_connection(stop_source.get_token(), state, pin) != EXIT_SUCCESS)
 		return stop_source.stop_requested() ? EXIT_SUCCESS : EXIT_FAILURE;
+	mdns.unpublish();
 
 	configure_server_environment();
 	set_environment_variable("WIVRN_HEADLESS_ENABLE_AUDIO", enable_audio ? "1" : "0", true);

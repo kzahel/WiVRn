@@ -65,6 +65,8 @@ static void pair_headset(test_socket & peer, const std::string & pin)
 	info.passthrough = true;
 	info.supported_codecs = {{video_codec::h265, false}};
 	info.system_name = "loopback";
+	// Exercise the host audio backend; samples are counted, not played.
+	info.speaker = from_headset::headset_info_packet::audio_description{.num_channels = 2, .sample_rate = 48000};
 	peer.send(std::move(info));
 }
 
@@ -101,6 +103,8 @@ int main() try
 	pair_headset(peer, pin);
 	XrTime next_pose = 0;
 	unsigned queries = 0;
+	size_t audio_packets = 0;
+	size_t audio_bytes = 0;
 	for (;;)
 	{
 		if (now() >= next_pose)
@@ -135,6 +139,15 @@ int main() try
 			        .sent_to_decoder = now(),
 			});
 			std::cout << "stream " << int(video->stream_item_idx) << " frame " << video->frame_idx << std::endl;
+		}
+		if (auto audio = std::get_if<to_headset::audio_stream_description>(&*packet); audio && audio->speaker)
+			std::cout << "audio speaker " << int(audio->speaker->num_channels) << " ch "
+			          << audio->speaker->sample_rate << " Hz" << std::endl;
+		if (auto audio = std::get_if<audio_data>(&*packet))
+		{
+			audio_bytes += audio->payload.size();
+			if (++audio_packets % 200 == 1)
+				std::cout << "audio packets " << audio_packets << " bytes " << audio_bytes << std::endl;
 		}
 	}
 }

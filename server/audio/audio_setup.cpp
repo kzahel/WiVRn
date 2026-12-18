@@ -33,6 +33,10 @@
 #include "audio_coreaudio.h"
 #endif
 
+#if WIVRN_USE_WASAPI
+#include "audio_wasapi.h"
+#endif
+
 std::unique_ptr<wivrn::audio_device> wivrn::audio_device::create(
         const std::string & source_name,
         const std::string & source_description,
@@ -57,6 +61,11 @@ std::unique_ptr<wivrn::audio_device> wivrn::audio_device::create(
 
 #if WIVRN_USE_COREAUDIO
 	if (auto res = create_coreaudio_handle(source_name, source_description, sink_name, sink_description, info, session))
+		return res;
+#endif
+
+#if WIVRN_USE_WASAPI
+	if (auto res = create_wasapi_handle(source_name, source_description, sink_name, sink_description, info, session))
 		return res;
 #endif
 	U_LOG_W("No audio backend available");

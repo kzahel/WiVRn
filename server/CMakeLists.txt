@@ -241,6 +241,15 @@ if (WIVRN_BUILD_SERVER_HOST_CORE)
 				"-framework Foundation"
 				"-framework ScreenCaptureKit")
 		endif()
+		if (WIVRN_USE_WASAPI)
+			target_sources(${server_target} PRIVATE audio/audio_wasapi.cpp audio/audio_pcm_sender.cpp)
+			target_link_libraries(${server_target} PRIVATE ole32 avrt)
+		endif()
+		if (WIN32 AND server_target STREQUAL "wivrn-server-headless")
+			# DNS-SD publication through the system mDNS responder
+			target_sources(${server_target} PRIVATE mdns_windows.cpp)
+			target_link_libraries(${server_target} PRIVATE dnsapi)
+		endif()
 
 		if (WIVRN_FEATURE_STEAMVR_LIGHTHOUSE)
 			target_include_directories(${server_target} SYSTEM PRIVATE ${monado_SOURCE_DIR}/src/xrt/drivers/steamvr_lh/)

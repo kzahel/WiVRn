@@ -131,6 +131,15 @@ public:
 
 } // namespace
 
+// The alpha stream (index 2) only gets a few percent of the total bitrate.
+// Keep a floor so that low-entropy alpha frames are never starved by the
+// rate controller (decision D6, same idea as the VideoToolbox encoder).
+static uint64_t stream_bitrate(uint8_t stream_idx, uint64_t bitrate)
+{
+	constexpr uint64_t alpha_bitrate_floor = 2'000'000;
+	return stream_idx == 2 ? std::max(bitrate, alpha_bitrate_floor) : bitrate;
+}
+
 static uint32_t align(uint32_t value, uint32_t alignment)
 {
 	if (alignment == 0)
@@ -197,9 +206,10 @@ wivrn::video_encoder_vulkan::video_encoder_vulkan(
 		}
 	}
 
+	const uint64_t bitrate = stream_bitrate(stream_idx, settings.bitrate);
 	rate_control_layer = vk::VideoEncodeRateControlLayerInfoKHR{
-	        .averageBitrate = std::min(settings.bitrate, encode_caps.maxBitrate),
-	        .maxBitrate = std::min(2 * settings.bitrate, encode_caps.maxBitrate),
+	        .averageBitrate = std::min(bitrate, encode_caps.maxBitrate),
+	        .maxBitrate = std::min(2 * bitrate, encode_caps.maxBitrate),
 	        .frameRateNumerator = uint32_t(settings.fps * 1'000'000),
 	        .frameRateDenominator = 1'000'000,
 	};
@@ -869,7 +879,7 @@ void wivrn::video_encoder_vulkan::present_image(vk::Image y_cbcr, vk::SemaphoreS
 	bool update_rate_control = false;
 	if (auto bitrate = pending_bitrate.exchange(0); bitrate and rate_control)
 	{
-		rate_control_layer.averageBitrate = std::min<uint64_t>(bitrate, encode_caps.maxBitrate);
+		rate_control_layer.averageBitrate = std::min<uint64_t>(stream_bitrate(stream_idx, bitrate), encode_caps.maxBitrate);
 		switch (rate_control->rateControlMode)
 		{
 			case vk::VideoEncodeRateControlModeFlagBitsKHR::eCbr:

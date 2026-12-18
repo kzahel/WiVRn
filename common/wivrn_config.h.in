@@ -41,6 +41,7 @@ static const int64_t max_extrapolation_ns = 80'000'000;
 
 #cmakedefine01 WIVRN_USE_PIPEWIRE
 #cmakedefine01 WIVRN_USE_COREAUDIO
+#cmakedefine01 WIVRN_USE_WASAPI
 
 #cmakedefine01 WIVRN_FEATURE_DEBUG_GUI
 #cmakedefine01 WIVRN_FEATURE_RENDERDOC

@@ -94,6 +94,14 @@ public:
 		return stream_available;
 	}
 
+	// Later reset() calls then only accept known headsets, so reconnects
+	// cannot be used to guess the PIN. Call before the session starts.
+	void disable_pairing()
+	{
+		if (state == encryption_state::pairing)
+			state = encryption_state::enabled;
+	}
+
 	bool is_active()
 	{
 		return active;
