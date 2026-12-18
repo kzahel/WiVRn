@@ -20,6 +20,12 @@
 
 #include "server/ipc_server_interface.h"
 
+#ifdef _WIN32
+#include <functional>
+#include <optional>
+#include <stop_token>
+#endif
+
 namespace wivrn
 {
 class ipc_server_cb : public ipc_server_callbacks
@@ -30,7 +36,14 @@ class ipc_server_cb : public ipc_server_callbacks
 	void client_connected(ipc_server *, uint32_t);
 	void client_disconnected(ipc_server *, uint32_t);
 
+#ifdef _WIN32
+	std::optional<std::stop_callback<std::function<void()>>> stop_server;
+#endif
+
 public:
+#ifdef _WIN32
+	std::stop_token shutdown;
+#endif
 	using base_t = void;
 	ipc_server_cb();
 };

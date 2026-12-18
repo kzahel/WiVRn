@@ -36,6 +36,7 @@
 #include <thread>
 
 #if defined(_WIN32)
+#include <windows.h>
 using control_pollfd = WSAPOLLFD;
 
 int
@@ -80,14 +81,90 @@ set_environment_variable(const char * name, const char * value, bool overwrite)
 #endif
 }
 
+#ifdef _WIN32
+std::atomic_bool console_stop;
+std::atomic_bool shutdown_complete;
+
+BOOL WINAPI console_handler(DWORD event)
+{
+	if (event != CTRL_C_EVENT && event != CTRL_BREAK_EVENT && event != CTRL_CLOSE_EVENT)
+		return FALSE;
+
+	console_stop = true;
+	// Windows terminates the process when the close handler returns.
+	if (event == CTRL_CLOSE_EVENT)
+		while (!shutdown_complete)
+			Sleep(10);
+	return TRUE;
+}
+
+struct console_control
+{
+	console_control()
+	{
+		SetConsoleCtrlHandler(console_handler, TRUE);
+	}
+
+	~console_control()
+	{
+		SetConsoleCtrlHandler(console_handler, FALSE);
+		shutdown_complete = true;
+	}
+};
+
+void monitor_stop(std::stop_token done, std::stop_source shutdown)
+{
+	// Detached hosts may have no stdin (or NUL). Only watch redirected
+	// input, without a blocking getline that could prevent thread teardown.
+	HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
+	DWORD type = GetFileType(input);
+	std::string line;
+	while (!done.stop_requested())
+	{
+		if (console_stop)
+			break;
+
+		DWORD available = 0;
+		if (type == FILE_TYPE_PIPE && !PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr))
+			break; // EOF
+		if (type == FILE_TYPE_DISK || available)
+		{
+			char c;
+			DWORD read;
+			if (!ReadFile(input, &c, 1, &read, nullptr) || !read)
+				break;
+			if (c == '\n')
+			{
+				if (line == "stop")
+					break;
+				line.clear();
+			}
+			else if (c != '\r' && line.size() < 5)
+				line += c;
+			continue;
+		}
+		Sleep(50);
+	}
+	if (!done.stop_requested())
+		shutdown.request_stop();
+}
+#endif
+
+bool env_flag(const char * name)
+{
+	const char * value = std::getenv(name);
+	std::string_view v = value ? value : "";
+	return !v.empty() && v != "0" && v != "false" && v != "FALSE" && v != "no";
+}
+
 void
 print_usage(const char * argv0)
 {
-	std::cerr << "Usage: " << argv0 << " [--config FILE] [--no-encrypt] [--enable-audio] [--help]\n";
+	std::cerr << "Usage: " << argv0 << " [--config FILE] [--no-encrypt] [--enable-audio] [--pin NNNNNN] [--help]\n";
 }
 
 bool
-parse_args(int argc, char * argv[], std::optional<std::filesystem::path> & config_file, bool & no_encrypt, bool & enable_audio)
+parse_args(int argc, char * argv[], std::optional<std::filesystem::path> & config_file, bool & no_encrypt, bool & enable_audio, std::string & pin)
 {
 	for (int i = 1; i < argc; ++i)
 	{
@@ -96,6 +173,14 @@ parse_args(int argc, char * argv[], std::optional<std::filesystem::path> & confi
 		{
 			print_usage(argv[0]);
 			return false;
+		}
+
+		if (arg == "--pin" && i + 1 < argc)
+		{
+			pin = argv[++i];
+			if (pin.empty())
+				throw std::invalid_argument("Missing PIN");
+			continue;
 		}
 
 		if (arg == "--no-encrypt")
@@ -118,7 +203,7 @@ parse_args(int argc, char * argv[], std::optional<std::filesystem::path> & confi
 
 		std::cerr << "Unknown argument: " << arg << "\n";
 		print_usage(argv[0]);
-		return false;
+		throw std::invalid_argument("Invalid command line");
 	}
 
 	return true;
@@ -137,11 +222,11 @@ generate_pairing_pin()
 }
 
 wivrn::wivrn_connection::encryption_state
-choose_encryption_state(bool no_encrypt)
+choose_encryption_state(bool no_encrypt, bool fixed_pin)
 {
 	if (no_encrypt)
 		return wivrn::wivrn_connection::encryption_state::disabled;
-	if (wivrn::known_keys().empty())
+	if (fixed_pin || env_flag("WIVRN_PAIRING") || wivrn::known_keys().empty())
 		return wivrn::wivrn_connection::encryption_state::pairing;
 	return wivrn::wivrn_connection::encryption_state::enabled;
 }
@@ -251,6 +336,20 @@ wait_for_initial_connection(std::stop_token stop_token, wivrn::wivrn_connection:
 		try
 		{
 			std::cerr << "Waiting for initial headset connection on TCP port " << config.port << "\n";
+#ifdef _WIN32
+			control_pollfd fd{headset_listen_socket, POLLIN, 0};
+			while (!stop_token.stop_requested() && poll_control_fds(&fd, 1, 100) == 0)
+			{
+				// Bounded poll lets stdin and console shutdown interrupt accept.
+			}
+			if (stop_token.stop_requested())
+				break;
+			if (!(fd.revents & POLLIN))
+			{
+				std::cerr << "Headset listener poll failed\n";
+				return EXIT_FAILURE;
+			}
+#endif
 			auto tcp = headset_listener->accept().first;
 			connection = std::make_unique<wivrn::wivrn_connection>(stop_token, state, pin, std::move(tcp));
 			std::cerr << "Initial headset handshake completed\n";
@@ -271,14 +370,19 @@ wait_for_initial_connection(std::stop_token stop_token, wivrn::wivrn_connection:
 } // namespace
 
 int
-main(int argc, char * argv[])
+main(int argc, char * argv[]) try
 {
 	std::optional<std::filesystem::path> config_file;
-	bool no_encrypt = false;
+	bool no_encrypt = env_flag("WIVRN_NO_ENCRYPT");
+	std::string pin;
+	if (const char * value = std::getenv("WIVRN_PAIRING_PIN"))
+		pin = value;
 	bool enable_audio = false;
-	if (!parse_args(argc, argv, config_file, no_encrypt, enable_audio))
+	if (!parse_args(argc, argv, config_file, no_encrypt, enable_audio, pin))
 		return EXIT_SUCCESS;
 
+	if (!pin.empty() && (pin.size() != 6 || pin.find_first_not_of("0123456789") != std::string::npos))
+		throw std::invalid_argument("Pairing PIN must be exactly six digits");
 	if (config_file)
 		wivrn::configuration::set_config_file(*config_file);
 
@@ -297,25 +401,35 @@ main(int argc, char * argv[])
 		return EXIT_FAILURE;
 	}
 
+	std::stop_source stop_source;
+#ifdef _WIN32
+	console_control console;
+	std::jthread monitor(monitor_stop, stop_source);
+#endif
 	std::jthread control_thread(drain_control_packets);
 
 	u_trace_marker_init();
 
-	auto state = choose_encryption_state(no_encrypt);
-	std::string pin;
+	auto state = choose_encryption_state(no_encrypt, !pin.empty());
 	if (state == wivrn::wivrn_connection::encryption_state::pairing)
 	{
-		pin = generate_pairing_pin();
+		if (pin.empty())
+			pin = generate_pairing_pin();
 		std::cerr << "Headset pairing enabled. PIN: " << pin << "\n";
 	}
 	else if (state == wivrn::wivrn_connection::encryption_state::disabled)
 	{
 		std::cerr << "Encryption disabled for headless host\n";
 	}
+	else
+	{
+		std::cerr << "Pairing disabled, only known headsets may connect\n";
+	}
 
-	std::stop_source stop_source;
+	// The Monado system needs the negotiated display and codec properties.
+	// Publish its pipe only after a successful headset handshake.
 	if (wait_for_initial_connection(stop_source.get_token(), state, pin) != EXIT_SUCCESS)
-		return EXIT_FAILURE;
+		return stop_source.stop_requested() ? EXIT_SUCCESS : EXIT_FAILURE;
 
 	configure_server_environment();
 	set_environment_variable("WIVRN_HEADLESS_ENABLE_AUDIO", enable_audio ? "1" : "0", true);
@@ -326,6 +440,9 @@ main(int argc, char * argv[])
 #endif
 
 	wivrn::ipc_server_cb server_cb;
+#ifdef _WIN32
+	server_cb.shutdown = stop_source.get_token();
+#endif
 	ipc_server_main_info server_info{
 	        .udgci =
 	                {
@@ -336,13 +453,10 @@ main(int argc, char * argv[])
 	        .no_stdin = true,
 	};
 
-	try
-	{
-		return ipc_server_main_common(&server_info, &server_cb, nullptr);
-	}
-	catch (const std::exception & e)
-	{
-		std::cerr << "Headless host failed: " << e.what() << "\n";
-		return EXIT_FAILURE;
-	}
+	return ipc_server_main_common(&server_info, &server_cb, &server_cb);
+}
+catch (const std::exception & e)
+{
+	std::cerr << "Headless host failed: " << e.what() << "\n";
+	return EXIT_FAILURE;
 }

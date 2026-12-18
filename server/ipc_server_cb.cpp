@@ -31,11 +31,17 @@ void ipc_server_cb::mainloop_entering(ipc_server * server, xrt_instance * xrt_in
 {
 	auto inst = static_cast<wivrn::instance *>(xrt_inst);
 	inst->set_ipc_server(server);
+#ifdef _WIN32
+	stop_server.emplace(shutdown, [server] { ipc_server_stop(server); });
+#endif
 }
 
 void ipc_server_cb::mainloop_leaving(ipc_server * server, xrt_instance * xrt_inst)
 {
 	auto inst = static_cast<wivrn::instance *>(xrt_inst);
+#ifdef _WIN32
+	stop_server.reset(); // No callback may outlive the server.
+#endif
 	inst->set_ipc_server(nullptr);
 }
 

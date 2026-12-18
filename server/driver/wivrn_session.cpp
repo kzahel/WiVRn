@@ -1184,6 +1184,8 @@ void wivrn_session::run_net(std::stop_token stop)
 		}
 		catch (const std::exception & e)
 		{
+			if (stop.stop_requested())
+				break;
 			U_LOG_W("Network exception: %s, Session paused.", e.what());
 			if (not recover_connection(stop))
 				break;
@@ -1273,9 +1275,9 @@ void wivrn_session::set_foveated_size(uint32_t width, uint32_t height)
 
 void wivrn_session::quit_if_no_client()
 {
-#ifndef WIVRN_SERVER_INPROC
-	// In-process, the application owns the runtime's lifetime: never
-	// self-terminate, keep waiting for the headset to come back.
+#if !defined(WIVRN_SERVER_INPROC) && !defined(_WIN32)
+	// The Windows daemon and the in-process runtime keep listening even
+	// when both the headset and the last OpenXR client disconnect.
 	uint32_t count;
 	{
 		scoped_lock lock(xrt_system.sessions.mutex);
