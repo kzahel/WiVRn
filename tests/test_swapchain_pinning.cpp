@@ -25,6 +25,8 @@
 #if defined(WIVRN_TEST_IPC_SERVER)
 #include "xrt/xrt_instance.h"
 
+extern "C" int listen_socket = -1;
+
 extern "C" xrt_result_t
 xrt_instance_create(struct xrt_instance_info * ii, struct xrt_instance ** out_xinst)
 {
