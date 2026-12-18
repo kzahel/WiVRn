@@ -28,9 +28,11 @@ namespace wivrn
 // Publishes a DNS-SD service through the Windows mDNS responder
 // (DnsServiceRegister), the Windows counterpart of avahi_publisher.
 //
-// Registration completes asynchronously. The destructor deregisters
-// synchronously (bounded wait) and never leaves a callback with a dangling
-// pointer: callbacks only reference reference-counted internal state.
+// Registration completes asynchronously. The destructor withdraws the
+// service: it deregisters (bounded wait), or cancels a pending registration.
+// A registration that still succeeds after withdrawal is deregistered as
+// soon as it completes. Callbacks only receive operation ids that resolve
+// to reference-counted internal state, never pointers to this object.
 class mdns_publisher
 {
 public:

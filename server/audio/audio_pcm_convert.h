@@ -110,6 +110,10 @@ public:
 					for (uint32_t d = 0; d < dst_channels; ++d)
 						cur[d] += v * gains[d];
 				}
+				// Large finite inputs can still overflow the downmix sum.
+				for (float & v: cur)
+					if (!std::isfinite(v))
+						v = 0.f;
 			}
 
 			// Emit every output sample between the previous and this frame.
@@ -136,6 +140,8 @@ private:
 
 	static int16_t to_s16(float v)
 	{
+		if (!std::isfinite(v)) // interpolation overflow
+			v = 0.f;
 		v = std::clamp(v, -1.f, 1.f);
 		return int16_t(std::lrintf(v * 32767.f));
 	}

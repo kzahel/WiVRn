@@ -47,7 +47,7 @@ public:
 	void resume(to_headset::audio_stream_description description);
 
 private:
-	void run(std::stop_token stop_token);
+	void run();
 	void trim_locked();
 
 	wivrn_session & session;
@@ -59,6 +59,7 @@ private:
 	std::vector<uint8_t> pending;
 	size_t read_offset = 0;
 	bool paused = true;
+	bool stopping = false; // guarded by mutex
 	std::jthread thread;
 };
 } // namespace wivrn

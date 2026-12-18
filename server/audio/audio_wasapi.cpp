@@ -58,6 +58,12 @@ constexpr DWORD poll_interval_ms = 5;
 constexpr auto device_check_interval = 500ms;
 constexpr DWORD retry_delay_ms = 1000;
 
+// Accepted headset speaker formats.
+constexpr uint8_t min_channels = 1;
+constexpr uint8_t max_channels = 8;
+constexpr uint32_t min_sample_rate = 8'000;
+constexpr uint32_t max_sample_rate = 192'000;
+
 std::string hresult_string(HRESULT hr)
 {
 	std::ostringstream str;
@@ -397,6 +403,18 @@ std::unique_ptr<wivrn::audio_device> wivrn::create_wasapi_handle(
 {
 	if (!info.speaker)
 		return nullptr;
+
+	// Validate the headset's request before allocating the sender or
+	// starting capture: it sizes packets and drives the resampler.
+	const auto & speaker = *info.speaker;
+	if (speaker.num_channels < min_channels || speaker.num_channels > max_channels ||
+	    speaker.sample_rate < min_sample_rate || speaker.sample_rate > max_sample_rate)
+	{
+		U_LOG_W("WASAPI: unsupported headset speaker format (%u ch, %u Hz), speaker audio disabled",
+		        unsigned(speaker.num_channels),
+		        unsigned(speaker.sample_rate));
+		return nullptr;
+	}
 
 	try
 	{

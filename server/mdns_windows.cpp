@@ -26,6 +26,8 @@
 #include <condition_variable>
 #include <iostream>
 #include <iterator>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <system_error>
 #include <vector>
@@ -74,6 +76,7 @@ std::wstring instance_label(std::wstring name)
 }
 } // namespace
 
+
 namespace wivrn
 {
 struct mdns_publisher::state
@@ -81,9 +84,9 @@ struct mdns_publisher::state
 	enum class phase
 	{
 		registering,
-		cancelling,
 		registered,
 		failed,
+		cancelled,
 		deregistering,
 		deregistered,
 	};
@@ -91,12 +94,16 @@ struct mdns_publisher::state
 	std::mutex mutex;
 	std::condition_variable cv;
 	phase current = phase::registering;
+	// Set when the publisher starts withdrawing the service. A registration
+	// that completes afterwards is deregistered immediately.
+	bool withdrawn = false;
+	uintptr_t register_operation = 0;
 
 	std::string log_name;
 	std::wstring service_name;
 	PDNS_SERVICE_INSTANCE instance = nullptr;
-	// The system may keep references to a request until its callback runs,
-	// so each request lives as long as this state.
+	// The system may use a request until its callback runs, so requests
+	// live as long as this state.
 	DNS_SERVICE_REGISTER_REQUEST register_request{};
 	DNS_SERVICE_REGISTER_REQUEST deregister_request{};
 	DNS_SERVICE_CANCEL cancel{};
@@ -106,51 +113,144 @@ struct mdns_publisher::state
 		if (instance)
 			DnsServiceFreeInstance(instance);
 	}
+};
+} // namespace wivrn
 
-	static void WINAPI on_complete(DWORD status, PVOID context, PDNS_SERVICE_INSTANCE result);
+namespace
+{
+using state_ptr = std::shared_ptr<wivrn::mdns_publisher::state>;
+using phase = wivrn::mdns_publisher::state::phase;
+
+// Callbacks receive an operation id, never a pointer. The registry keeps
+// the state (and the requests the system may still use) alive while an
+// operation can complete. Whoever takes an id handles that operation, so a
+// late or cancelled callback finds nothing and never frees anything twice.
+class operation_registry
+{
+public:
+	uintptr_t add(state_ptr st)
+	{
+		std::lock_guard lock(mutex);
+		uintptr_t id = next_id++;
+		operations.emplace(id, std::move(st));
+		return id;
+	}
+
+	state_ptr take(uintptr_t id)
+	{
+		std::lock_guard lock(mutex);
+		auto it = operations.find(id);
+		if (it == operations.end())
+			return nullptr;
+		state_ptr st = std::move(it->second);
+		operations.erase(it);
+		return st;
+	}
+
+private:
+	std::mutex mutex;
+	uintptr_t next_id = 1;
+	std::map<uintptr_t, state_ptr> operations;
 };
 
-void WINAPI mdns_publisher::state::on_complete(DWORD status, PVOID context, PDNS_SERVICE_INSTANCE result)
+operation_registry & pending_operations()
+{
+	// Never destroyed: system callbacks may still run during process exit.
+	static auto * registry = new operation_registry;
+	return *registry;
+}
+
+void WINAPI on_deregistered(DWORD status, PVOID context, PDNS_SERVICE_INSTANCE result)
 {
 	if (result)
 		DnsServiceFreeInstance(result);
-
-	// Each submitted request owns one strong reference. It keeps the state
-	// valid even when the publisher has been destroyed meanwhile.
-	std::unique_ptr<std::shared_ptr<state>> ref(static_cast<std::shared_ptr<state> *>(context));
-	if (!ref || !*ref)
+	state_ptr st = pending_operations().take(uintptr_t(context));
+	if (!st)
 		return;
-	state & self = **ref;
-
-	std::string message;
 	{
-		std::lock_guard lock(self.mutex);
-		switch (self.current)
-		{
-			case phase::registering:
-				self.current = status == ERROR_SUCCESS ? phase::registered : phase::failed;
-				message = status == ERROR_SUCCESS
-				                  ? "mDNS: published " + self.log_name + "\n"
-				                  : "mDNS: registration of " + self.log_name + " failed: " + std::system_category().message(int(status)) + " (direct and USB connections still work)\n";
-				break;
-			case phase::cancelling:
-				// The registration may have completed before the cancellation.
-				self.current = status == ERROR_SUCCESS ? phase::registered : phase::failed;
-				break;
-			case phase::deregistering:
-				self.current = phase::deregistered;
-				if (status != ERROR_SUCCESS)
-					message = "mDNS: deregistration of " + self.log_name + " reported: " + std::system_category().message(int(status)) + "\n";
-				break;
-			default:
-				break;
-		}
+		std::lock_guard lock(st->mutex);
+		st->current = phase::deregistered;
 	}
-	self.cv.notify_all();
-	if (!message.empty())
-		std::cerr << message << std::flush;
+	st->cv.notify_all();
+	if (status == ERROR_SUCCESS)
+		std::cerr << "mDNS: unpublished " + st->log_name + "\n" << std::flush;
+	else
+		std::cerr << "mDNS: deregistration of " + st->log_name + " failed: " + std::system_category().message(int(status)) + "\n" << std::flush;
 }
 
+// Starts deregistration once, from whichever thread sees the registered
+// service first.
+void deregister(const state_ptr & st)
+{
+	uintptr_t id = pending_operations().add(st);
+	{
+		std::lock_guard lock(st->mutex);
+		if (st->current != phase::registered)
+		{
+			pending_operations().take(id);
+			return;
+		}
+		st->current = phase::deregistering;
+		st->deregister_request = st->register_request;
+		st->deregister_request.pRegisterCompletionCallback = &on_deregistered;
+		st->deregister_request.pQueryContext = reinterpret_cast<PVOID>(id);
+	}
+
+	DWORD status = DnsServiceDeRegister(&st->deregister_request, nullptr);
+	if (status == DNS_REQUEST_PENDING || !pending_operations().take(id))
+		return;
+	{
+		std::lock_guard lock(st->mutex);
+		st->current = phase::deregistered;
+	}
+	st->cv.notify_all();
+	std::cerr << "mDNS: deregistration of " + st->log_name + " failed: " + std::system_category().message(int(status)) + "\n" << std::flush;
+}
+
+void CALLBACK deregister_work(PTP_CALLBACK_INSTANCE, PVOID context)
+{
+	if (state_ptr st = pending_operations().take(uintptr_t(context)))
+		deregister(st);
+}
+
+void WINAPI on_registered(DWORD status, PVOID context, PDNS_SERVICE_INSTANCE result)
+{
+	if (result)
+		DnsServiceFreeInstance(result);
+	state_ptr st = pending_operations().take(uintptr_t(context));
+	if (!st)
+		return; // cancelled, the publisher already gave up on this request
+
+	std::string message;
+	bool withdraw = false;
+	{
+		std::lock_guard lock(st->mutex);
+		if (st->current != phase::registering)
+			return;
+		st->current = status == ERROR_SUCCESS ? phase::registered : phase::failed;
+		withdraw = status == ERROR_SUCCESS && st->withdrawn;
+		if (!st->withdrawn)
+			message = status == ERROR_SUCCESS
+			                  ? "mDNS: published " + st->log_name + "\n"
+			                  : "mDNS: registration of " + st->log_name + " failed: " + std::system_category().message(int(status)) + " (direct and USB connections still work)\n";
+	}
+	st->cv.notify_all();
+	if (!message.empty())
+		std::cerr << message << std::flush;
+
+	if (withdraw)
+	{
+		// Withdrawn while registering: do not stay advertised. Deregister
+		// from the thread pool rather than inside the system callback.
+		uintptr_t id = pending_operations().add(st);
+		if (!TrySubmitThreadpoolCallback(&deregister_work, reinterpret_cast<PVOID>(id), nullptr) && pending_operations().take(id))
+			deregister(st);
+	}
+}
+} // namespace
+
+namespace wivrn
+{
 mdns_publisher::mdns_publisher(const std::string & name, const std::string & type, uint16_t port, const std::map<std::string, std::string> & txt) :
         st(std::make_shared<state>())
 {
@@ -192,59 +292,66 @@ mdns_publisher::mdns_publisher(const std::string & name, const std::string & typ
 	request.Version = DNS_QUERY_REQUEST_VERSION1;
 	request.InterfaceIndex = 0; // all interfaces
 	request.pServiceInstance = st->instance;
-	request.pRegisterCompletionCallback = &state::on_complete;
+	request.pRegisterCompletionCallback = &on_registered;
 	request.hCredentials = nullptr;
 	request.unicastEnabled = FALSE;
 
-	auto * ref = new std::shared_ptr<state>(st);
-	request.pQueryContext = ref;
+	st->register_operation = pending_operations().add(st);
+	request.pQueryContext = reinterpret_cast<PVOID>(st->register_operation);
 	DWORD status = DnsServiceRegister(&request, &st->cancel);
 	if (status != DNS_REQUEST_PENDING)
 	{
-		delete ref;
+		pending_operations().take(st->register_operation);
 		throw std::system_error(int(status), std::system_category(), "DnsServiceRegister");
 	}
 }
 
 mdns_publisher::~mdns_publisher()
 {
-	using phase = state::phase;
 	std::unique_lock lock(st->mutex);
+	st->withdrawn = true;
 	if (!st->cv.wait_for(lock, register_timeout, [this] { return st->current != phase::registering; }))
 	{
-		st->current = phase::cancelling;
 		lock.unlock();
 		DWORD status = DnsServiceRegisterCancel(&st->cancel);
 		lock.lock();
-		if (status == ERROR_SUCCESS)
-			st->cv.wait_for(lock, cancel_timeout, [this] { return st->current != phase::cancelling; });
-		if (st->current == phase::cancelling)
+		if (status != ERROR_SUCCESS)
 		{
-			// A late callback still holds its own reference to the state.
-			std::cerr << "mDNS: cancelled pending registration of " << st->log_name << "\n";
+			// The registration may still complete. Its callback sees the
+			// withdrawal and deregisters; the registry keeps the state.
+			std::cerr << "mDNS: cannot cancel the pending registration of " << st->log_name << ": "
+			          << std::system_category().message(int(status)) << ", withdrawing it on completion\n";
+			st->cv.wait_for(lock, cancel_timeout + deregister_timeout, [this] {
+				return st->current == phase::failed || st->current == phase::deregistered;
+			});
 			return;
+		}
+
+		st->cv.wait_for(lock, cancel_timeout, [this] { return st->current != phase::registering; });
+		if (st->current == phase::registering)
+		{
+			lock.unlock();
+			bool claimed = pending_operations().take(st->register_operation) != nullptr;
+			lock.lock();
+			if (claimed)
+			{
+				st->current = phase::cancelled;
+				std::cerr << "mDNS: cancelled pending registration of " << st->log_name << "\n";
+				return;
+			}
+			// The callback took the operation meanwhile, wait for its result.
+			st->cv.wait_for(lock, cancel_timeout, [this] { return st->current != phase::registering; });
 		}
 	}
 
-	if (st->current != phase::registered)
-		return;
-
-	st->current = phase::deregistering;
-	st->deregister_request = st->register_request;
-	auto * ref = new std::shared_ptr<state>(st);
-	st->deregister_request.pQueryContext = ref;
-	lock.unlock();
-	DWORD status = DnsServiceDeRegister(&st->deregister_request, nullptr);
-	lock.lock();
-	if (status != DNS_REQUEST_PENDING)
+	if (st->current == phase::registered)
 	{
-		delete ref;
-		std::cerr << "mDNS: DnsServiceDeRegister failed: " << std::system_category().message(int(status)) << "\n";
-		return;
+		lock.unlock();
+		deregister(st);
+		lock.lock();
 	}
-	if (st->cv.wait_for(lock, deregister_timeout, [this] { return st->current == phase::deregistered; }))
-		std::cerr << "mDNS: unpublished " << st->log_name << "\n";
-	else
+	if (st->current == phase::deregistering &&
+	    !st->cv.wait_for(lock, deregister_timeout, [this] { return st->current != phase::deregistering; }))
 		std::cerr << "mDNS: deregistration of " << st->log_name << " timed out\n";
 }
 } // namespace wivrn

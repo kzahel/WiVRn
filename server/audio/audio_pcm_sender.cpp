@@ -38,13 +38,19 @@ wivrn::audio_pcm_sender::audio_pcm_sender(wivrn_session & session, uint32_t samp
 	size_t packet_frames = std::max<size_t>(1, sample_rate * packet_duration_ms / 1000);
 	packet_bytes = packet_frames * num_channels * sizeof(int16_t);
 	max_buffer_bytes = packet_bytes * max_buffered_packets;
-	thread = std::jthread([this](std::stop_token stop_token) { run(stop_token); });
+	thread = std::jthread([this] { run(); });
 }
 
 wivrn::audio_pcm_sender::~audio_pcm_sender()
 {
-	thread.request_stop();
+	{
+		// Set under the mutex: the sender cannot miss the wakeup between
+		// checking its predicate and blocking.
+		std::lock_guard lock(mutex);
+		stopping = true;
+	}
 	cv.notify_all();
+	thread.join();
 }
 
 void wivrn::audio_pcm_sender::push_pcm_s16(std::span<const uint8_t> pcm)
@@ -77,7 +83,7 @@ void wivrn::audio_pcm_sender::resume(to_headset::audio_stream_description descri
 	cv.notify_one();
 }
 
-void wivrn::audio_pcm_sender::run(std::stop_token stop_token)
+void wivrn::audio_pcm_sender::run()
 {
 	while (true)
 	{
@@ -85,11 +91,11 @@ void wivrn::audio_pcm_sender::run(std::stop_token stop_token)
 		{
 			std::unique_lock lock(mutex);
 			cv.wait(lock, [&]() {
-				return stop_token.stop_requested() ||
+				return stopping ||
 				       (!paused && pending.size() - read_offset >= packet_bytes);
 			});
 
-			if (stop_token.stop_requested())
+			if (stopping)
 				return;
 
 			packet.resize(packet_bytes);

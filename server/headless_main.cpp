@@ -198,30 +198,36 @@ public:
 		if (!enabled || publisher)
 			return;
 
-		wivrn::configuration config;
-		if (config.publication == wivrn::service_publication::none)
-		{
-			std::cerr << "mDNS: service publication disabled by configuration\n";
-			enabled = false;
-			return;
-		}
-
-		// Same TXT records as the Avahi publication in main.cpp.
-		char protocol_string[17];
-		snprintf(protocol_string, sizeof(protocol_string), "%016" PRIx64, wivrn::protocol_version);
-		std::map<std::string, std::string> txt = {
-		        {"protocol", protocol_string},
-		        {"version", wivrn::display_version()},
-		        {"cookie", wivrn::server_cookie()},
-		};
+		// Discovery is optional: no failure here may escape into main or
+		// the control thread.
 		try
 		{
+			wivrn::configuration config;
+			if (config.publication == wivrn::service_publication::none)
+			{
+				std::cerr << "mDNS: service publication disabled by configuration\n";
+				enabled = false;
+				return;
+			}
+
+			// Same TXT records as the Avahi publication in main.cpp.
+			char protocol_string[17];
+			snprintf(protocol_string, sizeof(protocol_string), "%016" PRIx64, wivrn::protocol_version);
+			std::map<std::string, std::string> txt = {
+			        {"protocol", protocol_string},
+			        {"version", wivrn::display_version()},
+			        {"cookie", wivrn::server_cookie()},
+			};
 			publisher.emplace(config.hostname, "_wivrn._tcp", uint16_t(config.port), txt);
 		}
 		catch (const std::exception & e)
 		{
 			std::cerr << "mDNS: cannot publish _wivrn._tcp (" << e.what()
 			          << "), direct and USB connections still work\n";
+		}
+		catch (...)
+		{
+			std::cerr << "mDNS: cannot publish _wivrn._tcp, direct and USB connections still work\n";
 		}
 #endif
 	}
