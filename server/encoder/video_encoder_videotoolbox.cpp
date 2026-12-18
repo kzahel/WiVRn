@@ -245,14 +245,14 @@ video_encoder_videotoolbox::video_encoder_videotoolbox(
         options(settings.videotoolbox),
         codec(settings.codec == h265 ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264),
         format(ten_bit ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
-        current_bitrate(settings.bitrate),
+        current_bitrate(std::min<uint64_t>(settings.bitrate, std::numeric_limits<uint32_t>::max())),
         current_mode(options.effective(settings.fps))
 {
 	if ((settings.codec != h265 && settings.codec != h264) ||
 	    (settings.bit_depth != 8 && !ten_bit) || (settings.codec == h264 && ten_bit))
 		throw std::runtime_error("VideoToolbox requires 8-bit H.264 or 8/10-bit HEVC");
 
-	update_frame_rate(settings.fps);
+	update_frame_rate(settings.fps, current_bitrate);
 	try
 	{
 		for (auto & input: inputs)
@@ -310,7 +310,7 @@ video_encoder_videotoolbox::video_encoder_videotoolbox(
 	}
 }
 
-void video_encoder_videotoolbox::create_session(float fps)
+void video_encoder_videotoolbox::create_session(float fps, uint32_t bitrate_bps)
 {
 	const auto attributes = create_source_attributes(extent.width, extent.height, format);
 	const void * keys[] = {
@@ -320,7 +320,8 @@ void video_encoder_videotoolbox::create_session(float fps)
 	// On the M4 Pro the low-latency HEVC encoder blocks in EncodeFrame
 	// and rejects the speed hint. Standard real-time HEVC can overlap the
 	// eye encodes while we still wait for each slot's own callback.
-	const void * values[] = {kCFBooleanTrue, options.selected == videotoolbox_options::low_latency ? kCFBooleanTrue : kCFBooleanFalse};
+	const auto mode = options.effective(fps);
+	const void * values[] = {kCFBooleanTrue, mode == videotoolbox_options::low_latency ? kCFBooleanTrue : kCFBooleanFalse};
 	const auto spec = CFDictionaryCreate(kCFAllocatorDefault, keys, values, std::size(keys),
 	                                     &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	VTCompressionSessionRef session = nullptr;
@@ -330,26 +331,29 @@ void video_encoder_videotoolbox::create_session(float fps)
 	CFRelease(spec);
 	CFRelease(attributes);
 
-	if (status != noErr || !session)
-		throw std::runtime_error("VTCompressionSessionCreate: " + osstatus_string(status));
-
 	try
 	{
-		configure_session(session, fps);
+		if (status != noErr || !session)
+			throw std::runtime_error("VTCompressionSessionCreate: " + osstatus_string(status));
+		configure_session(session, fps, bitrate_bps);
 	}
 	catch (...)
 	{
-		VTCompressionSessionInvalidate(session);
-		CFRelease(session);
+		if (session)
+		{
+			VTCompressionSessionInvalidate(session);
+			CFRelease(session);
+		}
 		throw;
 	}
 
 	close_session();
 	active_session = session;
-	current_mode = options.effective(fps);
+	current_mode = mode;
+	current_bitrate = bitrate_bps;
 }
 
-void video_encoder_videotoolbox::configure_session(VTCompressionSessionRef session, float fps)
+void video_encoder_videotoolbox::configure_session(VTCompressionSessionRef session, float fps, uint32_t bitrate_bps)
 {
 	set_session_property(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
 	set_session_property(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
@@ -365,9 +369,10 @@ void video_encoder_videotoolbox::configure_session(VTCompressionSessionRef sessi
 	VTSessionSetProperty(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, interval);
 	CFRelease(interval);
 	set_expected_frame_rate(session, fps);
-	if (options.selected != videotoolbox_options::low_latency)
+	const auto mode = options.effective(fps);
+	if (mode != videotoolbox_options::low_latency)
 	{
-		const bool speed = options.effective(fps) == videotoolbox_options::speed;
+		const bool speed = mode == videotoolbox_options::speed;
 		const auto result = VTSessionSetProperty(session, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
 		                                         speed ? kCFBooleanTrue : kCFBooleanFalse);
 		if (result != noErr)
@@ -376,33 +381,36 @@ void video_encoder_videotoolbox::configure_session(VTCompressionSessionRef sessi
 		else
 			U_LOG_I("VideoToolbox stream %u at %.2f Hz: %s", unsigned(stream_idx), fps, speed ? "speed" : "quality");
 	}
-	update_bitrate(session, current_bitrate);
+	update_bitrate(session, bitrate_bps);
 
 	if (const auto status = VTCompressionSessionPrepareToEncodeFrames(session))
 		throw std::runtime_error("VTCompressionSessionPrepareToEncodeFrames: " + osstatus_string(status));
 }
 
-void video_encoder_videotoolbox::update_frame_rate(float fps)
+void video_encoder_videotoolbox::update_frame_rate(float fps, uint32_t bitrate_bps)
 {
-	frame_duration = CMTimeMake(1'000'000, std::max(1, int32_t(std::lround(fps * 1'000'000))));
+	const CMTime duration = CMTimeMake(1'000'000, std::max(1, int32_t(std::lround(fps * 1'000'000))));
 
 	// The M4 Pro accepts a new speed hint after preparation but keeps
 	// encoding at the original speed. Replace only on a mode transition,
 	// between callbacks and before the rate change's forced IDR.
-	if (!active_session)
-		return create_session(fps);
-	if (options.effective(fps) != current_mode)
+	if (active_session && options.effective(fps) == current_mode)
+		set_expected_frame_rate(active_session, fps);
+	else
 	{
 		try
 		{
-			return create_session(fps);
+			create_session(fps, bitrate_bps);
 		}
 		catch (const std::exception & e)
 		{
+			if (!active_session)
+				throw;
 			U_LOG_W("VideoToolbox stream %u: keeping previous mode: %s", unsigned(stream_idx), e.what());
+			set_expected_frame_rate(active_session, fps);
 		}
 	}
-	set_expected_frame_rate(active_session, fps);
+	frame_duration = duration;
 }
 
 void video_encoder_videotoolbox::update_bitrate(VTCompressionSessionRef session, uint32_t bitrate_bps)
@@ -421,10 +429,12 @@ void video_encoder_videotoolbox::update_bitrate(VTCompressionSessionRef session,
 	auto seconds = create_cf_number_s64(1);
 	const void * values[] = {bytes, seconds};
 	auto limits = CFArrayCreate(kCFAllocatorDefault, values, 2, &kCFTypeArrayCallBacks);
-	VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits);
+	const auto limits_status = VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits);
 	CFRelease(limits);
 	CFRelease(seconds);
 	CFRelease(bytes);
+	if (limits_status != noErr && limits_status != kVTPropertyNotSupportedErr)
+		U_LOG_W("VideoToolbox stream %u: DataRateLimits rejected (%d)", unsigned(stream_idx), int(limits_status));
 }
 
 void video_encoder_videotoolbox::present_image(vk::Image image, vk::SemaphoreSubmitInfo ready, uint8_t slot, uint64_t)
@@ -525,16 +535,22 @@ std::optional<video_encoder::data> video_encoder_videotoolbox::encode(uint8_t sl
 	}
 
 	const auto rate = pending_framerate.exchange(0);
-	const auto bitrate = pending_bitrate.exchange(0);
+	auto bitrate = pending_bitrate.load();
 	if (rate)
 	{
-		update_frame_rate(rate);
+		update_frame_rate(rate, bitrate ? bitrate : current_bitrate);
 		idr->reset();
 	}
 	if (bitrate)
 	{
-		update_bitrate(active_session, bitrate);
-		current_bitrate = bitrate;
+		// A replacement session already applied this target before preparation.
+		if (bitrate != current_bitrate)
+		{
+			update_bitrate(active_session, bitrate);
+			current_bitrate = bitrate;
+		}
+		// Acknowledge only the applied target, preserving any newer request.
+		pending_bitrate.compare_exchange_strong(bitrate, 0);
 	}
 
 	copy_pixels(slot);

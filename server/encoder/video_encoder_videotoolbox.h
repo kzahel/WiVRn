@@ -53,9 +53,9 @@ class video_encoder_videotoolbox : public video_encoder
 	CMTime frame_duration = kCMTimeInvalid;
 
 	void close_session();
-	void create_session(float fps);
-	void configure_session(VTCompressionSessionRef, float fps);
-	void update_frame_rate(float fps);
+	void create_session(float fps, uint32_t bitrate_bps);
+	void configure_session(VTCompressionSessionRef, float fps, uint32_t bitrate_bps);
+	void update_frame_rate(float fps, uint32_t bitrate_bps);
 	void update_bitrate(VTCompressionSessionRef, uint32_t bitrate_bps);
 	void copy_pixels(uint8_t slot);
 
