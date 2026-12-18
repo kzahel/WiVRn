@@ -1275,9 +1275,9 @@ void wivrn_session::set_foveated_size(uint32_t width, uint32_t height)
 
 void wivrn_session::quit_if_no_client()
 {
-#if !defined(WIVRN_SERVER_INPROC) && !defined(_WIN32)
-	// The Windows daemon and the in-process runtime keep listening even
-	// when both the headset and the last OpenXR client disconnect.
+#if !defined(WIVRN_SERVER_INPROC) && !defined(WIVRN_SERVER_HEADLESS)
+	// The headless daemon (Windows, macOS) and the in-process runtime keep
+	// listening even when both the headset and the last OpenXR client disconnect.
 	uint32_t count;
 	{
 		scoped_lock lock(xrt_system.sessions.mutex);

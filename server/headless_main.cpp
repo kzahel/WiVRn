@@ -43,6 +43,7 @@
 
 #if defined(_WIN32)
 #include "mdns_windows.h"
+#define WIVRN_HEADLESS_MDNS 1
 #include <windows.h>
 using control_pollfd = WSAPOLLFD;
 
@@ -52,6 +53,12 @@ poll_control_fds(control_pollfd * fds, size_t count, int timeout_ms)
 	return WSAPoll(fds, static_cast<ULONG>(count), timeout_ms);
 }
 #else
+#if defined(__APPLE__)
+#include "mdns_apple.h"
+#define WIVRN_HEADLESS_MDNS 1
+#endif
+#include <cerrno>
+#include <csignal>
 #include <poll.h>
 using control_pollfd = pollfd;
 
@@ -155,6 +162,23 @@ void monitor_stop(std::stop_token done, std::stop_source shutdown)
 	if (!done.stop_requested())
 		shutdown.request_stop();
 }
+#else
+volatile sig_atomic_t posix_stop_requested = 0;
+
+void posix_signal_handler(int)
+{
+	posix_stop_requested = 1;
+}
+
+void install_posix_signal_handlers()
+{
+	struct sigaction sa{};
+	sa.sa_handler = posix_signal_handler;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_RESETHAND;
+	sigaction(SIGTERM, &sa, nullptr);
+	sigaction(SIGINT, &sa, nullptr);
+}
 #endif
 
 bool env_flag(const char * name)
@@ -186,7 +210,7 @@ public:
 	{
 		std::lock_guard lock(mutex);
 		enabled = false;
-#ifdef _WIN32
+#ifdef WIVRN_HEADLESS_MDNS
 		publisher.reset();
 #endif
 	}
@@ -194,7 +218,7 @@ public:
 	void publish()
 	{
 		std::lock_guard lock(mutex);
-#ifdef _WIN32
+#ifdef WIVRN_HEADLESS_MDNS
 		if (!enabled || publisher)
 			return;
 
@@ -235,7 +259,7 @@ public:
 	void unpublish()
 	{
 		std::lock_guard lock(mutex);
-#ifdef _WIN32
+#ifdef WIVRN_HEADLESS_MDNS
 		publisher.reset();
 #endif
 	}
@@ -243,7 +267,7 @@ public:
 private:
 	std::mutex mutex;
 	bool enabled = false;
-#ifdef _WIN32
+#ifdef WIVRN_HEADLESS_MDNS
 	std::optional<wivrn::mdns_publisher> publisher;
 #endif
 };
@@ -403,8 +427,13 @@ drain_control_packets(std::stop_token stop)
 
 	while (!stop.stop_requested())
 	{
+		fd.revents = 0;
 		if (poll_control_fds(&fd, 1, 100) < 0)
 		{
+#if !defined(_WIN32)
+			if (errno == EINTR)
+				continue;
+#endif
 			perror("poll");
 			return;
 		}
@@ -465,7 +494,13 @@ sleep_unless_stopped(std::stop_token stop_token, std::chrono::milliseconds durat
 {
 	auto deadline = std::chrono::steady_clock::now() + duration;
 	while (!stop_token.stop_requested() && std::chrono::steady_clock::now() < deadline)
+	{
+#if !defined(_WIN32)
+		if (posix_stop_requested)
+			return;
+#endif
 		std::this_thread::sleep_for(std::chrono::milliseconds(100));
+	}
 }
 
 int
@@ -479,23 +514,50 @@ wait_for_initial_connection(std::stop_token stop_token, wivrn::wivrn_connection:
 	int pin_failures = 0;
 	while (!stop_token.stop_requested())
 	{
+#if !defined(_WIN32)
+		if (posix_stop_requested)
+			break;
+#endif
 		try
 		{
 			std::cerr << "Waiting for initial headset connection on TCP port " << config.port << "\n";
-#ifdef _WIN32
-			control_pollfd fd{headset_listen_socket, POLLIN, 0};
-			while (!stop_token.stop_requested() && poll_control_fds(&fd, 1, 100) == 0)
+			control_pollfd fd{
+			        .fd = static_cast<decltype(control_pollfd{}.fd)>(headset_listen_socket),
+			        .events = POLLIN,
+			        .revents = 0,
+			};
+			while (!stop_token.stop_requested())
 			{
-				// Bounded poll lets stdin and console shutdown interrupt accept.
+#if !defined(_WIN32)
+				if (posix_stop_requested)
+					return EXIT_FAILURE;
+#endif
+				fd.revents = 0;
+				int ready = poll_control_fds(&fd, 1, 100);
+				if (ready == 0)
+					continue;
+				if (ready < 0)
+				{
+#if !defined(_WIN32)
+					if (errno == EINTR)
+						continue;
+#endif
+					std::cerr << "Headset listener poll failed\n";
+					return EXIT_FAILURE;
+				}
+				break;
 			}
 			if (stop_token.stop_requested())
 				break;
+#if !defined(_WIN32)
+			if (posix_stop_requested)
+				break;
+#endif
 			if (!(fd.revents & POLLIN))
 			{
 				std::cerr << "Headset listener poll failed\n";
 				return EXIT_FAILURE;
 			}
-#endif
 			auto tcp = headset_listener->accept().first;
 			connection = std::make_unique<wivrn::wivrn_connection>(stop_token, state, pin, std::move(tcp));
 			connection->disable_pairing();
@@ -544,7 +606,7 @@ main(int argc, char * argv[]) try
 
 	std::cerr << "WiVRn " << wivrn::display_version() << " headless host starting\n";
 	std::cerr << "Headless audio " << (enable_audio ? "enabled" : "disabled") << "\n";
-#ifdef _WIN32
+#ifdef WIVRN_HEADLESS_MDNS
 	std::cerr << "mDNS service publication " << (publish ? "enabled" : "disabled") << "\n";
 #endif
 
@@ -564,6 +626,8 @@ main(int argc, char * argv[]) try
 #ifdef _WIN32
 	console_control console;
 	std::jthread monitor(monitor_stop, stop_source);
+#else
+	install_posix_signal_handlers();
 #endif
 	service_publisher_scope publication(publish);
 	std::jthread control_thread(drain_control_packets);
@@ -589,8 +653,18 @@ main(int argc, char * argv[]) try
 	// The Monado system needs the negotiated display and codec properties.
 	// Publish its pipe only after a successful headset handshake.
 	if (wait_for_initial_connection(stop_source.get_token(), state, pin) != EXIT_SUCCESS)
+	{
+#if !defined(_WIN32)
+		if (posix_stop_requested)
+			return EXIT_SUCCESS;
+#endif
 		return stop_source.stop_requested() ? EXIT_SUCCESS : EXIT_FAILURE;
+	}
 	mdns.unpublish();
+#if !defined(_WIN32)
+	if (posix_stop_requested)
+		return EXIT_SUCCESS;
+#endif
 
 	configure_server_environment();
 	set_environment_variable("WIVRN_HEADLESS_ENABLE_AUDIO", enable_audio ? "1" : "0", true);

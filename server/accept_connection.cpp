@@ -71,6 +71,10 @@ std::unique_ptr<wivrn::TCP> wivrn::accept_connection(wivrn_session & cnx, std::s
 	{
 		if (poll_accept_fds(fds, std::size(fds), 100) < 0)
 		{
+#if !defined(_WIN32)
+			if (errno == EINTR)
+				continue;
+#endif
 			perror("poll");
 			return {};
 		}
