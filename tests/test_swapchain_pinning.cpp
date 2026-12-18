@@ -2,8 +2,11 @@
 
 #include "compositor/swapchain_pin.h"
 
+#include "multi/comp_multi_private.h"
 #include "os/os_threading.h"
 #include "util/comp_swapchain.h"
+#include "util/u_handles.h"
+#include "util/u_pacing.h"
 #include "util/u_time.h"
 #include "xrt/xrt_defines.h"
 
@@ -14,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -30,8 +34,8 @@ xrt_instance_create(struct xrt_instance_info * ii, struct xrt_instance ** out_xi
 #endif
 
 #if defined(WIVRN_TEST_IPC_SERVER) && defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
-#include "server/ipc_server.h"
 #include "ipc_server_generated.h"
+#include "server/ipc_server.h"
 #include <cerrno>
 #include <fcntl.h>
 #include <unistd.h>
@@ -62,13 +66,23 @@ struct test_comp_swapchain
 	        errorcheck_mutex(use_errorcheck_mutex)
 	{
 		vk.log_level = U_LOGGING_WARN;
-		sc.vk = &vk;
+
+		// Use the standard comp_swapchain_import_init entry point with an
+		// out-of-range native_image_count so set_common_fields wires up the
+		// real static swapchain_{inc,dec}_image_use and swapchain_wait_image
+		// hooks without requiring any Vulkan device or custom header exports.
+		xrt_swapchain_create_info info{};
+		xrt_result_t init_res = comp_swapchain_import_init(
+		        &sc, nullptr, &vk, nullptr, &info, nullptr, XRT_MAX_SWAPCHAIN_IMAGES + 1);
+		assert(init_res != XRT_SUCCESS);
+		(void)init_res;
+
 		sc.base.base.reference.count = 1;
 		sc.base.base.image_count = image_count;
-		sc.base.base.inc_image_use = comp_swapchain_inc_image_use;
-		sc.base.base.dec_image_use = comp_swapchain_dec_image_use;
-		sc.base.base.wait_image = comp_swapchain_wait_image;
 		sc.base.base.destroy = [](xrt_swapchain *) {};
+		assert(sc.base.base.inc_image_use != nullptr);
+		assert(sc.base.base.dec_image_use != nullptr);
+		assert(sc.base.base.wait_image != nullptr);
 
 		for (uint32_t i = 0; i < image_count; ++i)
 		{
@@ -171,6 +185,70 @@ struct mock_swapchain
 	}
 };
 
+struct dummy_pacing_app
+{
+	u_pacing_app base{};
+
+	dummy_pacing_app()
+	{
+		base.predict = [](u_pacing_app *, int64_t, int64_t * fid, int64_t * wake, int64_t * disp, int64_t * period) {
+			*fid = 1;
+			*wake = 0;
+			*disp = 0;
+			*period = 11'111'111;
+		};
+		base.mark_point = [](u_pacing_app *, int64_t, u_timing_point, int64_t) {};
+		base.mark_delivered = [](u_pacing_app *, int64_t, int64_t, int64_t) {};
+		base.mark_gpu_done = [](u_pacing_app *, int64_t, int64_t) {};
+		base.mark_discarded = [](u_pacing_app *, int64_t, int64_t) {};
+		base.latched = [](u_pacing_app *, int64_t, int64_t, int64_t) {};
+		base.retired = [](u_pacing_app *, int64_t, int64_t) {};
+		base.info = [](u_pacing_app *, int64_t, int64_t, int64_t) {};
+		base.destroy = [](u_pacing_app *) {};
+	}
+};
+
+struct dummy_pacing_factory
+{
+	u_pacing_app_factory base{};
+	dummy_pacing_app app{};
+
+	dummy_pacing_factory()
+	{
+		base.create = [](u_pacing_app_factory * upaf, u_pacing_app ** out_upa) -> xrt_result_t {
+			auto * self = reinterpret_cast<dummy_pacing_factory *>(upaf);
+			*out_upa = &self->app.base;
+			return XRT_SUCCESS;
+		};
+		base.destroy = [](u_pacing_app_factory *) {};
+	}
+};
+
+struct test_multi_env
+{
+	xrt_compositor_native xcn{};
+	dummy_pacing_factory upaf{};
+	struct multi_system_compositor msc{};
+
+	test_multi_env()
+	{
+		msc.xcn = &xcn;
+		msc.upaf = &upaf.base;
+		os_mutex_init(&msc.list_and_timing_lock);
+		os_mutex_init(&msc.wake_mutex);
+		os_cond_init(&msc.wake_cond);
+		os_thread_helper_init(&msc.oth);
+	}
+
+	~test_multi_env()
+	{
+		os_thread_helper_destroy(&msc.oth);
+		os_cond_destroy(&msc.wake_cond);
+		os_mutex_destroy(&msc.wake_mutex);
+		os_mutex_destroy(&msc.list_and_timing_lock);
+	}
+};
+
 bool test_comp_swapchain_bounds_and_timeouts()
 {
 	test_comp_swapchain tsc(3, true);
@@ -256,10 +334,6 @@ bool test_comp_swapchain_no_double_unlock_under_contention(bool use_errorcheck)
 	std::atomic<bool> lock_violation{false};
 	std::atomic<bool> in_cs{false};
 
-	// Two contender threads verify mutual exclusion on use_mutex while
-	// inc/dec repeatedly transition use_count 1 -> 0. A double-unlock bug in
-	// dec_image_use would unlock a contender's held mutex and allow both
-	// contenders into the critical section simultaneously (or fail unlock).
 	auto contender_fn = [&] {
 		while (!stop.load(std::memory_order_acquire))
 		{
@@ -320,8 +394,6 @@ bool test_pin_set_normal_and_dedup_layers()
 	xrt_layer_frame_data frame_data{};
 	comp_layer_accum_begin(&accum, &frame_data);
 
-	// Stereo projection depth layer sharing color_sc[1] across both eyes,
-	// with separate depth indices depth_sc[0] and depth_sc[2].
 	xrt_swapchain * color_views[XRT_MAX_VIEWS] = {&color_sc.base, &color_sc.base};
 	xrt_swapchain * depth_views[XRT_MAX_VIEWS] = {&depth_sc.base, &depth_sc.base};
 	xrt_layer_data proj{};
@@ -348,15 +420,14 @@ bool test_pin_set_normal_and_dedup_layers()
 	eq2.equirect2.sub.image_index = 1;
 	comp_layer_accum_equirect2(&accum, &eq2_sc.base, &eq2);
 
-	// Passthrough layer has no swapchain.
 	accum.layers[accum.layer_count].data.type = XRT_LAYER_PASSTHROUGH;
 	accum.layer_count++;
 
 	swapchain_pin_set slot;
-	slot.pin_layers(accum);
+	CHECK(slot.pin_layers(accum));
 
 	CHECK(slot.has_pins());
-	CHECK(slot.count() == 6); // color[1], depth[0], depth[2], quad[1], cyl[0], eq2[1]
+	CHECK(slot.count() == 6);
 	CHECK(color_sc.use_counts[1].load() == 1);
 	CHECK(color_sc.base.reference.count == 2);
 	CHECK(depth_sc.use_counts[0].load() == 1);
@@ -366,7 +437,6 @@ bool test_pin_set_normal_and_dedup_layers()
 	CHECK(cyl_sc.use_counts[0].load() == 1);
 	CHECK(eq2_sc.use_counts[1].load() == 1);
 
-	// Concurrent & repeated unpin calls must decrement exactly once.
 	std::thread t1([&] { slot.unpin(); });
 	std::thread t2([&] { slot.unpin(); });
 	slot.unpin();
@@ -392,39 +462,69 @@ bool test_pin_set_normal_and_dedup_layers()
 	return true;
 }
 
-bool test_repeated_layer_overlapping_slots_blocks_client_overwrite()
+// Regression test for P1.1: verifies that an image in mc->delivered remains
+// protected across the gap AFTER WiVRn's Frame A GPU read finishes and BEFORE
+// a repeated presentation of Frame A is submitted, and unblocks only once BOTH
+// mc->delivered has moved to Frame B AND WiVRn's GPU read finishes.
+bool test_multi_delivered_protects_gap_before_repeated_layer()
 {
+	test_multi_env env;
+	xrt_session_info xsi{};
+	xrt_compositor_native * mc_xcn = nullptr;
+	CHECK(multi_compositor_create(&env.msc, &xsi, nullptr, &mc_xcn) == XRT_SUCCESS);
+	xrt_compositor * mc_xc = &mc_xcn->base;
+	struct multi_compositor * mc = multi_compositor(mc_xc);
+
+	xrt_begin_session_info bsi{};
+	bsi.view_type = XRT_VIEW_TYPE_STEREO;
+	CHECK(xrt_comp_begin_session(mc_xc, &bsi) == XRT_SUCCESS);
+
 	test_comp_swapchain tsc(3, true);
 	xrt_swapchain * xsc = tsc.base();
+	xrt_device dummy_dev{};
 
-	comp_layer_accum accum{};
-	xrt_layer_frame_data frame_data{};
-	comp_layer_accum_begin(&accum, &frame_data);
-
+	// Submit Frame A referencing image 0 into multi_compositor (no fence -> immediate scheduled).
+	xrt_layer_frame_data frame_a{};
+	frame_a.frame_id = 1;
+	frame_a.display_time_ns = 1'000'000'000;
+	CHECK(xrt_comp_layer_begin(mc_xc, &frame_a) == XRT_SUCCESS);
 	xrt_swapchain * views[XRT_MAX_VIEWS] = {xsc, xsc};
-	xrt_layer_data proj{};
-	proj.type = XRT_LAYER_PROJECTION;
-	proj.view_count = 2;
-	proj.proj.v[0].sub.image_index = 0;
-	proj.proj.v[1].sub.image_index = 0;
-	comp_layer_accum_projection(&accum, views, &proj);
+	xrt_layer_data proj_a{};
+	proj_a.type = XRT_LAYER_PROJECTION;
+	proj_a.view_count = 2;
+	proj_a.proj.v[0].sub.image_index = 0;
+	proj_a.proj.v[1].sub.image_index = 0;
+	CHECK(xrt_comp_layer_projection(mc_xc, &dummy_dev, views, &proj_a) == XRT_SUCCESS);
+	CHECK(xrt_comp_layer_commit(mc_xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
+
+	// Deliver Frame A into mc->delivered under list_and_timing_lock.
+	os_mutex_lock(&env.msc.list_and_timing_lock);
+	multi_compositor_deliver_any_frames(mc, frame_a.display_time_ns);
+	os_mutex_unlock(&env.msc.list_and_timing_lock);
+	CHECK(tsc.sc.images[0].use_count > 0);
+
+	// WiVRn compositor pins Frame A into slot 0 for GPU read.
+	comp_layer_accum accum_a{};
+	comp_layer_accum_begin(&accum_a, &frame_a);
+	comp_layer_accum_projection(&accum_a, views, &proj_a);
 
 	swapchain_pin_set slot0;
+	CHECK(slot0.pin_layers(accum_a));
+
+	// Frame A GPU read finishes and Worker 0 unpins slot 0.
+	slot0.unpin();
+
+	// CRITICAL GAP (P1.1): even though slot 0 finished and unpinned, mc->delivered
+	// still holds Frame A so a repeated layer can still read image 0. Client
+	// wait_image(0) MUST still block/timeout and never overwrite image 0!
+	CHECK(tsc.sc.images[0].use_count > 0);
+	CHECK(xrt_swapchain_wait_image(xsc, 15 * U_TIME_1MS_IN_NS, 0) == XRT_TIMEOUT);
+
+	// Repeated layer: WiVRn submits Frame A again into slot 1.
 	swapchain_pin_set slot1;
+	CHECK(slot1.pin_layers(accum_a));
 
-	// Frame 1 commits image 0 into slot0.
-	slot0.pin_layers(accum);
-	CHECK(tsc.sc.images[0].use_count == 1);
-	CHECK(xsc->reference.count == 2);
-
-	// Client trying to reuse image 0 immediately must time out.
-	CHECK(xrt_swapchain_wait_image(xsc, 10 * U_TIME_1MS_IN_NS, 0) == XRT_TIMEOUT);
-
-	// Frame 2 repeats the same layer (image 0) into slot1 while slot0 is still in flight.
-	slot1.pin_layers(accum);
-	CHECK(tsc.sc.images[0].use_count == 2);
-	CHECK(xsc->reference.count == 3);
-
+	// Client starts blocking wait on image 0 while Frame B (image 1) is delivered.
 	std::atomic<bool> waiter_done{false};
 	std::atomic<xrt_result_t> wait_result{XRT_ERROR_VULKAN};
 	std::thread client_waiter([&] {
@@ -432,31 +532,86 @@ bool test_repeated_layer_overlapping_slots_blocks_client_overwrite()
 		waiter_done.store(true, std::memory_order_release);
 	});
 
-	// Slot 0 finishes GPU read and unpins; repeated layer in slot 1 is still active -> client stays blocked.
-	slot0.unpin();
+	// Client renders into image 1 (which is unpinned -> wait_image succeeds immediately!)
+	// and submits Frame B.
+	CHECK(xrt_swapchain_wait_image(xsc, 0, 1) == XRT_SUCCESS);
+	xrt_layer_frame_data frame_b{};
+	frame_b.frame_id = 2;
+	frame_b.display_time_ns = 2'000'000'000;
+	CHECK(xrt_comp_layer_begin(mc_xc, &frame_b) == XRT_SUCCESS);
+	xrt_layer_data proj_b = proj_a;
+	proj_b.proj.v[0].sub.image_index = 1;
+	proj_b.proj.v[1].sub.image_index = 1;
+	CHECK(xrt_comp_layer_projection(mc_xc, &dummy_dev, views, &proj_b) == XRT_SUCCESS);
+	CHECK(xrt_comp_layer_commit(mc_xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
+
+	// Deliver Frame B: mc->delivered pins image 1 and releases image 0, but slot 1
+	// is still reading image 0 on GPU -> client waiter MUST stay blocked.
+	os_mutex_lock(&env.msc.list_and_timing_lock);
+	multi_compositor_deliver_any_frames(mc, frame_b.display_time_ns);
+	os_mutex_unlock(&env.msc.list_and_timing_lock);
+	CHECK(tsc.sc.images[1].use_count > 0);
 	CHECK(tsc.sc.images[0].use_count == 1);
 	std::this_thread::sleep_for(std::chrono::milliseconds(15));
 	CHECK(!waiter_done.load(std::memory_order_acquire));
 
-	// Slot 1 finishes GPU read and unpins -> client unblocks immediately.
+	// Repeated layer GPU read finishes -> slot 1 unpins -> client waiter unblocks!
 	slot1.unpin();
 	client_waiter.join();
-
 	CHECK(waiter_done.load(std::memory_order_acquire));
 	CHECK(wait_result.load(std::memory_order_acquire) == XRT_SUCCESS);
 	CHECK(tsc.sc.images[0].use_count == 0);
+
+	// Verify 1-image static swapchain is NEVER pinned by mc->delivered (no deadlock).
+	test_comp_swapchain static_tsc(1, true);
+	xrt_swapchain * static_xsc = static_tsc.base();
+	xrt_layer_frame_data frame_c{};
+	frame_c.frame_id = 3;
+	frame_c.display_time_ns = 3'000'000'000;
+	CHECK(xrt_comp_layer_begin(mc_xc, &frame_c) == XRT_SUCCESS);
+	xrt_layer_data quad_static{};
+	quad_static.type = XRT_LAYER_QUAD;
+	quad_static.quad.sub.image_index = 0;
+	CHECK(xrt_comp_layer_quad(mc_xc, &dummy_dev, static_xsc, &quad_static) == XRT_SUCCESS);
+	CHECK(xrt_comp_layer_commit(mc_xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
+	os_mutex_lock(&env.msc.list_and_timing_lock);
+	multi_compositor_deliver_any_frames(mc, frame_c.display_time_ns);
+	os_mutex_unlock(&env.msc.list_and_timing_lock);
+	CHECK(static_tsc.sc.images[0].use_count == 0);
+	CHECK(tsc.sc.images[1].use_count == 0);
+	CHECK(xrt_swapchain_wait_image(static_xsc, 0, 0) == XRT_SUCCESS);
+
+	// Re-deliver image 2, then verify end_session clears delivered and unpins image 2.
+	xrt_layer_frame_data frame_d{};
+	frame_d.frame_id = 4;
+	frame_d.display_time_ns = 4'000'000'000;
+	CHECK(xrt_comp_layer_begin(mc_xc, &frame_d) == XRT_SUCCESS);
+	xrt_layer_data proj_d = proj_a;
+	proj_d.proj.v[0].sub.image_index = 2;
+	proj_d.proj.v[1].sub.image_index = 2;
+	CHECK(xrt_comp_layer_projection(mc_xc, &dummy_dev, views, &proj_d) == XRT_SUCCESS);
+	CHECK(xrt_comp_layer_commit(mc_xc, XRT_GRAPHICS_SYNC_HANDLE_INVALID) == XRT_SUCCESS);
+	os_mutex_lock(&env.msc.list_and_timing_lock);
+	multi_compositor_deliver_any_frames(mc, frame_d.display_time_ns);
+	os_mutex_unlock(&env.msc.list_and_timing_lock);
+	CHECK(tsc.sc.images[2].use_count > 0);
+
+	CHECK(xrt_comp_end_session(mc_xc) == XRT_SUCCESS);
+	CHECK(tsc.sc.images[2].use_count == 0);
+
+	xrt_comp_destroy(&mc_xc);
 	CHECK(xsc->reference.count == 1);
+	CHECK(static_xsc->reference.count == 1);
 	return true;
 }
 
-bool test_pin_set_edge_cases_and_teardown()
+// Regression test for P1.2 & P2.3: strong reference acquired at layer_* time
+// keeps a swapchain alive even if the client destroys it before layer_commit,
+// and out-of-range image indices are rejected without leaving partial pins.
+bool test_pin_layer_early_ref_and_invalid_index_rejection()
 {
-	// 1. Swapchain without inc/dec hooks: holds reference safely without crashing.
 	mock_swapchain no_hooks(2, false);
-	// 2. Normal swapchain with out-of-range image_index: skips inc/dec, holds ref cleanly.
-	mock_swapchain oob_sc(2, true);
-	// 3. Swapchain whose client reference drops while pinned: destroy must run
-	//    only AFTER dec_image_use brings use_count back to 0.
+	mock_swapchain valid_sc(2, true);
 	mock_swapchain retiring_sc(2, true);
 
 	comp_layer_accum accum{};
@@ -470,41 +625,63 @@ bool test_pin_set_edge_cases_and_teardown()
 
 	xrt_layer_data q2{};
 	q2.type = XRT_LAYER_QUAD;
-	q2.quad.sub.image_index = 5; // >= image_count (2)
-	comp_layer_accum_quad(&accum, &oob_sc.base, &q2);
+	q2.quad.sub.image_index = 1;
+	comp_layer_accum_quad(&accum, &retiring_sc.base, &q2);
 
-	xrt_layer_data q3{};
-	q3.type = XRT_LAYER_QUAD;
-	q3.quad.sub.image_index = 1;
-	comp_layer_accum_quad(&accum, &retiring_sc.base, &q3);
+	// Acquire pins incrementally during layer_* (simulating transfer_layers_locked).
+	swapchain_pin_set pending_pins;
+	CHECK(pending_pins.pin_layer(accum.layers[0]));
+	CHECK(pending_pins.pin_layer(accum.layers[1]));
+	CHECK(no_hooks.base.reference.count == 2);
+	CHECK(retiring_sc.base.reference.count == 2);
+	CHECK(retiring_sc.use_counts[1].load() == 1);
 
+	// Client drops its reference BEFORE layer_commit runs (P1.2 race window).
+	xrt_swapchain * client_ref = &retiring_sc.base;
+	xrt_swapchain_reference(&client_ref, nullptr);
+	CHECK(retiring_sc.base.reference.count == 1);
+	CHECK(retiring_sc.destroy_calls.load() == 0);
+
+	// Transfer owned pins into a submission slot without re-reffing borrowed pointers.
 	{
-		swapchain_pin_set slot;
-		slot.pin_layers(accum);
-
-		CHECK(no_hooks.base.reference.count == 2);
-		CHECK(oob_sc.base.reference.count == 2);
-		CHECK(oob_sc.total_incs.load() == 0);
-		CHECK(retiring_sc.base.reference.count == 2);
-		CHECK(retiring_sc.use_counts[1].load() == 1);
-
-		// Simulate client destroying retiring_sc while compositor still pins image 1.
-		xrt_swapchain * client_ref = &retiring_sc.base;
-		xrt_swapchain_reference(&client_ref, nullptr);
-		CHECK(retiring_sc.base.reference.count == 1);
+		swapchain_pin_set slot = std::move(pending_pins);
+		CHECK(!pending_pins.has_pins());
+		CHECK(slot.count() == 2);
 		CHECK(retiring_sc.destroy_calls.load() == 0);
-		// Destructor of slot must unpin everything cleanly on scope exit.
+		// Scope exit unpins slot: dec_image_use must run BEFORE destroy.
 	}
 
 	CHECK(no_hooks.base.reference.count == 1);
-	CHECK(oob_sc.base.reference.count == 1);
-	CHECK(oob_sc.total_incs.load() == 0);
-	CHECK(oob_sc.total_decs.load() == 0);
 	CHECK(retiring_sc.use_counts[1].load() == 0);
 	CHECK(retiring_sc.total_incs.load() == 1);
 	CHECK(retiring_sc.total_decs.load() == 1);
 	CHECK(retiring_sc.destroy_calls.load() == 1);
 	CHECK(!retiring_sc.destroyed_with_nonzero_use.load());
+
+	// P2.3: invalid image_index >= image_count must be rejected cleanly with
+	// zero leaked pins or references.
+	comp_layer_accum bad_accum{};
+	comp_layer_accum_begin(&bad_accum, &frame_data);
+	xrt_layer_data good_quad{};
+	good_quad.type = XRT_LAYER_QUAD;
+	good_quad.quad.sub.image_index = 0;
+	comp_layer_accum_quad(&bad_accum, &valid_sc.base, &good_quad);
+
+	xrt_layer_data bad_quad{};
+	bad_quad.type = XRT_LAYER_QUAD;
+	bad_quad.quad.sub.image_index = 5; // >= image_count (2)
+	comp_layer_accum_quad(&bad_accum, &valid_sc.base, &bad_quad);
+
+	CHECK(!swapchain_pin_set::validate_layer(bad_accum.layers[1]));
+	CHECK(!swapchain_pin_set::validate_layers(bad_accum));
+
+	swapchain_pin_set reject_slot;
+	CHECK(!reject_slot.pin_layer(bad_accum.layers[1]));
+	CHECK(!reject_slot.pin_layers(bad_accum));
+	CHECK(!reject_slot.has_pins());
+	CHECK(valid_sc.total_incs.load() == 0);
+	CHECK(valid_sc.total_decs.load() == 0);
+	CHECK(valid_sc.base.reference.count == 1);
 	return true;
 }
 
@@ -532,31 +709,82 @@ bool test_ipc_layer_sync_fd_cleanup_on_errors()
 	CHECK(is_fd_closed(fds1[0]));
 	CHECK(is_fd_closed(fds1[1]));
 
+	// Heap-allocate ~6.6 MiB ipc_shared_memory fixture (P2.5).
+	auto ism = std::make_unique<ipc_shared_memory>();
+	ics.server_thread_index = 0;
+	server.isms[0] = ism.get();
+
 	// Case 2: invalid slot_id must close all received sync fds.
+	static int begin_calls = 0;
+	static xrt_result_t begin_result = XRT_SUCCESS;
+	static xrt_result_t commit_result = XRT_SUCCESS;
+	static int commit_calls = 0;
+	begin_calls = 0;
+	begin_result = XRT_SUCCESS;
+	commit_result = XRT_SUCCESS;
+	commit_calls = 0;
+
 	xrt_compositor dummy_xc{};
-	dummy_xc.layer_begin = [](xrt_compositor *, const xrt_layer_frame_data *) { return XRT_SUCCESS; };
+	dummy_xc.layer_begin = [](xrt_compositor *, const xrt_layer_frame_data *) -> xrt_result_t {
+		begin_calls++;
+		return begin_result;
+	};
+	dummy_xc.layer_commit = [](xrt_compositor *, xrt_graphics_sync_handle_t h) -> xrt_result_t {
+		commit_calls++;
+		u_graphics_sync_unref(&h);
+		return commit_result;
+	};
 	ics.xc = &dummy_xc;
+
 	int fds2[2] = {-1, -1};
 	CHECK(pipe(fds2) == 0);
 	xrt_graphics_sync_handle_t handles2[1] = {fds2[0]};
 	ret = ipc_handle_compositor_layer_sync(&ics, IPC_MAX_SLOTS, &free_slot, handles2, 1);
 	CHECK(ret == XRT_ERROR_IPC_FAILURE);
+	CHECK(begin_calls == 0);
 	CHECK(is_fd_closed(fds2[0]));
 	close(fds2[1]);
 
-	// Case 3: _update_layers failure must close the saved sync fd.
-	ipc_shared_memory ism{};
-	ism.slots[0].layer_count = 1;
-	ism.slots[0].layers[0].data.type = static_cast<xrt_layer_type>(9999);
-	ics.server_thread_index = 0;
-	server.isms[0] = &ism;
+	// Case 3: valid layer type (XRT_LAYER_QUAD) with invalid xdev/swapchain
+	// must fail validation BEFORE layer_begin (no dirty compositor state) and close sync fd.
+	ism->slots[0].layer_count = 1;
+	ism->slots[0].layers[0].data.type = XRT_LAYER_QUAD;
+	ism->slots[0].layers[0].xdev_id = 99;
+	ism->slots[0].layers[0].swapchain_ids[0] = 0; // ics.xscs[0] == NULL
 	int fds3[2] = {-1, -1};
 	CHECK(pipe(fds3) == 0);
 	xrt_graphics_sync_handle_t handles3[1] = {fds3[0]};
 	ret = ipc_handle_compositor_layer_sync(&ics, 0, &free_slot, handles3, 1);
-	CHECK(ret != XRT_SUCCESS);
+	CHECK(ret == XRT_ERROR_IPC_FAILURE);
+	CHECK(begin_calls == 0);
+	CHECK(commit_calls == 0);
 	CHECK(is_fd_closed(fds3[0]));
 	close(fds3[1]);
+
+	// Case 4: xrt_comp_layer_begin failure closes sync fd and propagates error.
+	ism->slots[0].layer_count = 0;
+	begin_result = XRT_ERROR_VULKAN;
+	int fds4[2] = {-1, -1};
+	CHECK(pipe(fds4) == 0);
+	xrt_graphics_sync_handle_t handles4[1] = {fds4[0]};
+	ret = ipc_handle_compositor_layer_sync(&ics, 0, &free_slot, handles4, 1);
+	CHECK(ret == XRT_ERROR_VULKAN);
+	CHECK(begin_calls == 1);
+	CHECK(commit_calls == 0);
+	CHECK(is_fd_closed(fds4[0]));
+	close(fds4[1]);
+
+	// Case 5: xrt_comp_layer_commit error is propagated without double-closing handle.
+	begin_result = XRT_SUCCESS;
+	commit_result = XRT_ERROR_NATIVE_HANDLE_FENCE_ERROR;
+	int fds5[2] = {-1, -1};
+	CHECK(pipe(fds5) == 0);
+	xrt_graphics_sync_handle_t handles5[1] = {fds5[0]};
+	ret = ipc_handle_compositor_layer_sync(&ics, 0, &free_slot, handles5, 1);
+	CHECK(ret == XRT_ERROR_NATIVE_HANDLE_FENCE_ERROR);
+	CHECK(commit_calls == 1);
+	CHECK(is_fd_closed(fds5[0]));
+	close(fds5[1]);
 
 	return true;
 }
@@ -576,9 +804,9 @@ int main()
 		return 1;
 	if (!test_pin_set_normal_and_dedup_layers())
 		return 1;
-	if (!test_repeated_layer_overlapping_slots_blocks_client_overwrite())
+	if (!test_multi_delivered_protects_gap_before_repeated_layer())
 		return 1;
-	if (!test_pin_set_edge_cases_and_teardown())
+	if (!test_pin_layer_early_ref_and_invalid_index_rejection())
 		return 1;
 #if defined(WIVRN_TEST_IPC_SERVER) && defined(XRT_GRAPHICS_SYNC_HANDLE_IS_FD)
 	if (!test_ipc_layer_sync_fd_cleanup_on_errors())

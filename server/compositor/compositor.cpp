@@ -334,9 +334,108 @@ xrt_result_t compositor::discard_frame(int64_t frame_id)
 	return XRT_SUCCESS;
 }
 
+xrt_result_t compositor::layer_begin(const xrt_layer_frame_data * data)
+{
+	pending_pins.unpin();
+	return comp_layer_accum_begin(&layer_accum, data);
+}
+
+xrt_result_t compositor::pin_last_accumulated_layer()
+{
+	assert(layer_accum.layer_count > 0);
+	const uint32_t idx = layer_accum.layer_count - 1;
+	if (not pending_pins.pin_layer(layer_accum.layers[idx]))
+	{
+		U_LOG_W("Rejecting layer #%u with invalid swapchain or out-of-range image index", idx);
+		layer_accum.layer_count = idx;
+		return XRT_ERROR_INVALID_ARGUMENT;
+	}
+	return XRT_SUCCESS;
+}
+
+xrt_result_t compositor::layer_projection(xrt_device * xdev,
+                                          xrt_swapchain * xsc[XRT_MAX_VIEWS],
+                                          const xrt_layer_data * data)
+{
+	if (layer_accum.layer_count >= XRT_MAX_LAYERS)
+		return XRT_ERROR_INVALID_ARGUMENT;
+	xrt_result_t xret = comp_layer_accum_projection(&layer_accum, xsc, data);
+	if (xret != XRT_SUCCESS)
+		return xret;
+	return pin_last_accumulated_layer();
+}
+
+xrt_result_t compositor::layer_projection_depth(xrt_device * xdev,
+                                                xrt_swapchain * xsc[XRT_MAX_VIEWS],
+                                                xrt_swapchain * d_xsc[XRT_MAX_VIEWS],
+                                                const xrt_layer_data * data)
+{
+	if (layer_accum.layer_count >= XRT_MAX_LAYERS)
+		return XRT_ERROR_INVALID_ARGUMENT;
+	xrt_result_t xret = comp_layer_accum_projection_depth(&layer_accum, xsc, d_xsc, data);
+	if (xret != XRT_SUCCESS)
+		return xret;
+	return pin_last_accumulated_layer();
+}
+
+xrt_result_t compositor::layer_quad(xrt_device * xdev, xrt_swapchain * xsc, const xrt_layer_data * data)
+{
+	if (layer_accum.layer_count >= XRT_MAX_LAYERS)
+		return XRT_ERROR_INVALID_ARGUMENT;
+	xrt_result_t xret = comp_layer_accum_quad(&layer_accum, xsc, data);
+	if (xret != XRT_SUCCESS)
+		return xret;
+	return pin_last_accumulated_layer();
+}
+
+xrt_result_t compositor::layer_cube(xrt_device * xdev, xrt_swapchain * xsc, const xrt_layer_data * data)
+{
+	if (layer_accum.layer_count >= XRT_MAX_LAYERS)
+		return XRT_ERROR_INVALID_ARGUMENT;
+	xrt_result_t xret = comp_layer_accum_cube(&layer_accum, xsc, data);
+	if (xret != XRT_SUCCESS)
+		return xret;
+	return pin_last_accumulated_layer();
+}
+
+xrt_result_t compositor::layer_cylinder(xrt_device * xdev, xrt_swapchain * xsc, const xrt_layer_data * data)
+{
+	if (layer_accum.layer_count >= XRT_MAX_LAYERS)
+		return XRT_ERROR_INVALID_ARGUMENT;
+	xrt_result_t xret = comp_layer_accum_cylinder(&layer_accum, xsc, data);
+	if (xret != XRT_SUCCESS)
+		return xret;
+	return pin_last_accumulated_layer();
+}
+
+xrt_result_t compositor::layer_equirect1(xrt_device * xdev, xrt_swapchain * xsc, const xrt_layer_data * data)
+{
+	if (layer_accum.layer_count >= XRT_MAX_LAYERS)
+		return XRT_ERROR_INVALID_ARGUMENT;
+	xrt_result_t xret = comp_layer_accum_equirect1(&layer_accum, xsc, data);
+	if (xret != XRT_SUCCESS)
+		return xret;
+	return pin_last_accumulated_layer();
+}
+
+xrt_result_t compositor::layer_equirect2(xrt_device * xdev, xrt_swapchain * xsc, const xrt_layer_data * data)
+{
+	if (layer_accum.layer_count >= XRT_MAX_LAYERS)
+		return XRT_ERROR_INVALID_ARGUMENT;
+	xrt_result_t xret = comp_layer_accum_equirect2(&layer_accum, xsc, data);
+	if (xret != XRT_SUCCESS)
+		return xret;
+	return pin_last_accumulated_layer();
+}
+
 xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 {
 	u_graphics_sync_unref(&sync_handle);
+
+	// Take ownership of the swapchain references and image-use pins acquired
+	// during layer_begin/layer_* (while multi_system_compositor held its lock)
+	// so every drop or unwind path releases them cleanly.
+	swapchain_pin_set frame_pins = std::move(pending_pins);
 
 	// Move waited frame to rendering frame, clear waited.
 	comp_frame_move_and_clear_locked(&frame.rendering, &frame.waited);
@@ -351,6 +450,11 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		comp_frame_clear_locked(&frame.rendering);
 		return XRT_SUCCESS;
 	};
+	if (not swapchain_pin_set::validate_layers(layer_accum))
+	{
+		U_LOG_W("Dropping frame %ld with invalid swapchain image index", frame.rendering.id);
+		return drop();
+	}
 	if (paused or std::ranges::any_of(encode_requests, [](const auto & request) { return request.load() >= 0; })
 	    or not session.connected() or not session.get_offset())
 		return drop();
@@ -360,23 +464,18 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		return drop();
 
 	auto & slot = images[i];
-	if (not wait_for_image(slot))
-	{
-		slot.busy = false;
-		return drop();
-	}
-
-	// Pin all referenced client swapchain images before submitting GPU reads,
-	// and guarantee exact 1:1 unpinning on any unwind before encoder handoff.
-	slot.pinned_images.pin_layers(layer_accum);
+	bool owns_new_pins = false;
 	bool submitted = false;
 	bool dispatched = false;
+	beman::inplace_vector::inplace_vector<video_encoder *, 3> presented_encoders;
 	struct commit_unwind
 	{
 		compositor * self;
 		image & slot;
+		bool & owns_new_pins;
 		bool & submitted;
 		bool & dispatched;
+		beman::inplace_vector::inplace_vector<video_encoder *, 3> & presented;
 		~commit_unwind()
 		{
 			if (dispatched)
@@ -385,17 +484,37 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 			{
 				try
 				{
-					if (not self->wait_for_slot_semaphore(slot.sem_value, U_TIME_1S_IN_NS))
+					if (self->wait_for_slot_semaphore(slot.sem_value, U_TIME_1S_IN_NS) != vk::Result::eSuccess)
+					{
+						std::lock_guard lock{self->vk.queue.mutex};
 						self->vk.device.waitIdle();
+					}
 				}
 				catch (...)
 				{
 				}
 			}
-			slot.pinned_images.unpin();
+			if (owns_new_pins)
+				slot.pinned_images.unpin();
+			for (auto * enc: presented)
+			{
+				try
+				{
+					enc->encode(self->session, slot.view_info, slot.frame_index);
+				}
+				catch (...)
+				{
+				}
+			}
 			slot.busy = false;
 		}
-	} unwind{this, slot, submitted, dispatched};
+	} unwind{this, slot, owns_new_pins, submitted, dispatched, presented_encoders};
+
+	if (not wait_for_image(slot))
+		return drop();
+
+	slot.pinned_images = std::move(frame_pins);
+	owns_new_pins = true;
 
 	auto & cmd = slot.cmd;
 	auto & query_pool = slot.query_pool;
@@ -596,6 +715,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 		        slot.image,
 		        sem_info,
 		        info.frame_id);
+		presented_encoders.push_back(encoder.get());
 	}
 
 	const unsigned threads = encoder_thread_count();
@@ -620,7 +740,7 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 	// Wait for the previous submission (never the one just submitted) before
 	// destroying retired client swapchains so no in-flight GPU read can race.
 	const uint64_t previous_sem = sem_info.value - 1;
-	if (previous_sem == 0 or wait_for_slot_semaphore(previous_sem, U_TIME_1S_IN_NS))
+	if (previous_sem == 0 or wait_for_slot_semaphore(previous_sem, U_TIME_1S_IN_NS) == vk::Result::eSuccess)
 	{
 		comp_swapchain_shared_garbage_collect(&cscs);
 	}
@@ -695,14 +815,14 @@ xrt_result_t compositor::get_view_config(
 	return XRT_ERROR_UNSUPPORTED_VIEW_TYPE;
 }
 
-bool compositor::wait_for_slot_semaphore(uint64_t value, uint64_t timeout_ns)
+vk::Result compositor::wait_for_slot_semaphore(uint64_t value, uint64_t timeout_ns)
 {
 	const vk::SemaphoreWaitInfo wait{
 	        .semaphoreCount = 1,
 	        .pSemaphores = &*sem,
 	        .pValues = &value,
 	};
-	return vk.device.waitSemaphores(wait, timeout_ns) == vk::Result::eSuccess;
+	return vk.device.waitSemaphores(wait, timeout_ns);
 }
 
 bool compositor::wait_for_image(image & slot)
@@ -713,7 +833,7 @@ bool compositor::wait_for_image(image & slot)
 		return true;
 	}
 
-	if (not wait_for_slot_semaphore(slot.sem_value, U_TIME_1S_IN_NS))
+	if (wait_for_slot_semaphore(slot.sem_value, U_TIME_1S_IN_NS) != vk::Result::eSuccess)
 	{
 		U_LOG_IFL_W(log_level, "compositor timeout");
 		return false;
@@ -767,22 +887,36 @@ void compositor::wait_and_unpin(image & slot, std::stop_token tok)
 
 	try
 	{
-		// Wait in bounded slices so stop() is responsive while still unpinning
-		// as soon as the compositor compute shader finishes reading the client
-		// swapchain images (typically < 1 ms).
+		// Keep polling in stop-aware slices until the semaphore signals, stop is
+		// requested, or a terminal Vulkan error occurs; never abandon an active
+		// pin while the GPU may still finish later.
 		constexpr uint64_t slice_ns = 100 * U_TIME_1MS_IN_NS;
-		constexpr int max_slices = 50; // 5s total, matching wait_encoders_idle
-		for (int attempt = 0; attempt < max_slices; ++attempt)
+		constexpr int warn_after_slices = 50; // 5s
+		int slices = 0;
+		bool warned = false;
+		while (true)
 		{
-			if (wait_for_slot_semaphore(sem_value, slice_ns))
+			const vk::Result res = wait_for_slot_semaphore(sem_value, slice_ns);
+			if (res == vk::Result::eSuccess)
 			{
 				slot.pinned_images.unpin();
 				return;
 			}
+			if (res != vk::Result::eTimeout)
+			{
+				U_LOG_W("swapchain unpin wait failed with Vulkan result %s for frame %llu",
+				        vk::to_string(res).c_str(), (unsigned long long)slot.frame_index);
+				return;
+			}
 			if (tok.stop_requested())
 				return;
+			if (++slices >= warn_after_slices && not warned)
+			{
+				warned = true;
+				U_LOG_IFL_W(log_level, "Still waiting to unpin swapchain images for frame %llu",
+				            (unsigned long long)slot.frame_index);
+			}
 		}
-		U_LOG_IFL_W(log_level, "Timed out waiting to unpin swapchain images for frame %llu", (unsigned long long)slot.frame_index);
 	}
 	catch (const std::exception & e)
 	{
@@ -966,6 +1100,16 @@ compositor::compositor(wivrn_session & session) :
 	}
 
 	comp_base_init(this);
+	// Acquire strong swapchain references and per-image use pins during
+	// layer_begin/layer_* while multi_system_compositor holds list_and_timing_lock.
+	base.base.layer_begin = method_pointer<&compositor::layer_begin>;
+	base.base.layer_projection = method_pointer<&compositor::layer_projection>;
+	base.base.layer_projection_depth = method_pointer<&compositor::layer_projection_depth>;
+	base.base.layer_quad = method_pointer<&compositor::layer_quad>;
+	base.base.layer_cube = method_pointer<&compositor::layer_cube>;
+	base.base.layer_cylinder = method_pointer<&compositor::layer_cylinder>;
+	base.base.layer_equirect1 = method_pointer<&compositor::layer_equirect1>;
+	base.base.layer_equirect2 = method_pointer<&compositor::layer_equirect2>;
 
 	// Tie the lifetimes of swapchains to Vulkan.
 	xrt_result_t xret = comp_swapchain_shared_init(&cscs, &c_base->vk);
@@ -1053,6 +1197,7 @@ compositor::~compositor()
 	u_var_remove_root(this);
 	stop();
 	vk.device.waitIdle();
+	pending_pins.unpin();
 	for (auto & slot: images)
 		slot.pinned_images.unpin();
 	struct comp_base * c_base = this;

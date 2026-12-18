@@ -22,10 +22,11 @@ add_executable(test_swapchain_pinning
 )
 target_include_directories(test_swapchain_pinning PRIVATE ../server)
 target_link_libraries(test_swapchain_pinning PRIVATE
-    comp_util aux_vk aux_os aux_util xrt-interfaces Vulkan::Vulkan
+    comp_util comp_multi aux_vk aux_os aux_util xrt-interfaces Vulkan::Vulkan
 )
 if(TARGET ipc_server)
     target_compile_definitions(test_swapchain_pinning PRIVATE WIVRN_TEST_IPC_SERVER)
     target_link_libraries(test_swapchain_pinning PRIVATE ipc_server ipc_shared)
 endif()
 add_test(NAME test_swapchain_pinning COMMAND test_swapchain_pinning)
+set_tests_properties(test_swapchain_pinning PROPERTIES TIMEOUT 30)

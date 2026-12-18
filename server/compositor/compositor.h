@@ -96,6 +96,7 @@ private:
 	std::array<encoder_settings, 3> settings;
 
 	std::array<image, 2> images;
+	swapchain_pin_set pending_pins;
 	vk::raii::Semaphore sem;
 	uint64_t next_signal = 0;
 	size_t next_image = 0;
@@ -152,6 +153,21 @@ private:
 	}
 	xrt_result_t discard_frame(int64_t frame_id);
 
+	xrt_result_t layer_begin(const xrt_layer_frame_data * data);
+	xrt_result_t layer_projection(xrt_device * xdev,
+	                              xrt_swapchain * xsc[XRT_MAX_VIEWS],
+	                              const xrt_layer_data * data);
+	xrt_result_t layer_projection_depth(xrt_device * xdev,
+	                                    xrt_swapchain * xsc[XRT_MAX_VIEWS],
+	                                    xrt_swapchain * d_xsc[XRT_MAX_VIEWS],
+	                                    const xrt_layer_data * data);
+	xrt_result_t layer_quad(xrt_device * xdev, xrt_swapchain * xsc, const xrt_layer_data * data);
+	xrt_result_t layer_cube(xrt_device * xdev, xrt_swapchain * xsc, const xrt_layer_data * data);
+	xrt_result_t layer_cylinder(xrt_device * xdev, xrt_swapchain * xsc, const xrt_layer_data * data);
+	xrt_result_t layer_equirect1(xrt_device * xdev, xrt_swapchain * xsc, const xrt_layer_data * data);
+	xrt_result_t layer_equirect2(xrt_device * xdev, xrt_swapchain * xsc, const xrt_layer_data * data);
+	xrt_result_t pin_last_accumulated_layer();
+
 	xrt_result_t layer_commit(xrt_graphics_sync_handle_t sync_handle);
 
 	xrt_result_t get_display_refresh_rate(float * out_display_refresh_rate_hz);
@@ -170,7 +186,7 @@ private:
 	}
 
 	int acquire_image();
-	bool wait_for_slot_semaphore(uint64_t value, uint64_t timeout_ns);
+	vk::Result wait_for_slot_semaphore(uint64_t value, uint64_t timeout_ns);
 	bool wait_for_image(image &);
 	void wait_and_unpin(image &, std::stop_token);
 
